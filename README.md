@@ -34,10 +34,10 @@ GridSplit Studio is a local-first workspace for preparing scripts and storyboard
 
 ### Image Generation Studio
 - Download a GridSplit Colab image-worker notebook and connect one or more temporary Cloudflare Quick Tunnels.
-- Paste a complete `gridsplit-image-batch` JSON file with a shared style guide, quality settings, image prompts and per-image seeds.
+- Paste a complete `gridsplit-image-batch` JSON file with a shared style guide, quality settings, image prompts and per-image seeds, then generate directly across connected workers with one click.
 - Check all workers, compare model/runtime profiles, then generate images in parallel with one active job per worker.
 - Stable job fingerprints, saved queue state, worker-side idempotency and no automatic reassignment of uncertain work prevent duplicate job submissions.
-- Keep generated PNGs in a local IndexedDB library, export them as a ZIP, or add them to a selected project's production image sequence.
+- Keep generated PNGs in a local IndexedDB library, download all completed images as a ZIP with one click, or add them to a selected project's production image sequence.
 - Images are generated on the user's Colab GPU. The default notebook loads the public SDXL base checkpoint; model weights are not bundled with GridSplit. See [the setup and JSON guide](docs/IMAGE_GENERATION.md).
 
 ### Media timing and subtitles (M17–M19)

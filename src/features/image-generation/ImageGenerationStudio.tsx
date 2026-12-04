@@ -119,18 +119,43 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     return next;
   };
 
-  const addJsonToQueue = async (source = jsonText) => {
+  const enqueueJsonBatch = async (source: string) => {
     setNotice("");
     try {
       const parsed = parseImageBatchJson(source);
       const generated = await createImageJobs(parsed);
-      const existing = new Set((await listImageJobs()).map((job) => job.id));
-      const candidates = generated.filter((job) => !existing.has(job.id));
-      const inserted = await addImageJobs(candidates);
-      setJobs(await listImageJobs());
-      const skipped = generated.length - inserted;
-      setNotice(`${inserted} unique image${inserted === 1 ? "" : "s"} added to the queue${skipped ? `; ${skipped} duplicate request${skipped === 1 ? "" : "s"} skipped` : ""}.`);
-    } catch (error) { setNotice(error instanceof Error ? error.message : "Could not add the image JSON to the queue."); }
+      const inserted = await addImageJobs(generated);
+      const currentJobs = await listImageJobs();
+      setJobs(currentJobs);
+      return { inserted, total: generated.length, jobs: currentJobs };
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not add the image JSON to the queue.");
+      return null;
+    }
+  };
+
+  const addJsonToQueue = async (source = jsonText) => {
+    const result = await enqueueJsonBatch(source);
+    if (!result) return;
+    const skipped = result.total - result.inserted;
+    setNotice(`${result.inserted} unique image${result.inserted === 1 ? "" : "s"} added to the queue${skipped ? `; ${skipped} duplicate request${skipped === 1 ? "" : "s"} skipped` : ""}.`);
+  };
+
+  const generateJsonBatch = async () => {
+    if (runningRef.current) return;
+    const result = await enqueueJsonBatch(jsonText);
+    if (!result) return;
+    const pendingCount = result.jobs.filter((job) => job.status === "queued").length;
+    if (!pendingCount) {
+      setNotice(`No queued images remain. ${result.total - result.inserted} duplicate or already processed request${result.total - result.inserted === 1 ? "" : "s"} skipped.`);
+      return;
+    }
+    if (!consistentWorkers.length || !profilesMatch) {
+      setNotice(`${pendingCount} image${pendingCount === 1 ? "" : "s"} queued. Check matching Colab workers, then choose Start all.`);
+      return;
+    }
+    setNotice(`Starting ${pendingCount} queued image${pendingCount === 1 ? "" : "s"} across ${consistentWorkers.length} Colab worker${consistentWorkers.length === 1 ? "" : "s"}…`);
+    await startBatch(true);
   };
 
   const addTunnelLines = () => {
@@ -227,8 +252,8 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     }
   };
 
-  const startBatch = async () => {
-    if (runningRef.current || !consistentWorkers.length || !queued.length) return;
+  const startBatch = async (allowFreshQueue = false) => {
+    if (runningRef.current || !consistentWorkers.length || (!allowFreshQueue && !queued.length)) return;
     if (typeof navigator !== "undefined" && navigator.locks) {
       try {
         await navigator.locks.request("gridsplit-image-generation-runner", { ifAvailable: true }, async (lock) => {
@@ -405,7 +430,10 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
         placeholder={'Paste JSON with format "gridsplit-image-batch", version 1, a shared styleGuide, settings, and an images array.'}
         aria-label="Paste complete image generation JSON" spellCheck={false}/>
       <div className="image-generation-json-footer"><span>Supports {MAX_IMAGE_JOBS} prompts per batch · images stay in this browser after download from Colab.</span>
-        <button type="button" className="image-generation-button image-generation-primary" disabled={!jsonText.trim() || isRunning} onClick={() => void addJsonToQueue()}><Plus size={14}/> Add batch to queue</button>
+        <div className="image-generation-json-footer-actions">
+          <button type="button" className="image-generation-button image-generation-primary" disabled={!jsonText.trim() || isRunning || !consistentWorkers.length || !profilesMatch} onClick={() => void generateJsonBatch()}><Play size={14}/> Generate batch with {consistentWorkers.length} worker{consistentWorkers.length === 1 ? "" : "s"}</button>
+          <button type="button" className="image-generation-button image-generation-secondary" disabled={!jsonText.trim() || isRunning} onClick={() => void addJsonToQueue()}><Plus size={14}/> Add to queue</button>
+        </div>
       </div>
       <details className="image-generation-json-help"><summary>Required JSON structure</summary><pre>{IMAGE_BATCH_EXAMPLE}</pre></details>
     </section>
@@ -421,7 +449,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
           {isRunning ? <LoaderCircle className="image-generation-spin" size={15}/> : <Play size={15}/>} {isRunning ? "Generating…" : `Start all ${queued.length} queued`}
         </button>
         {isRunning && <button type="button" className="image-generation-button image-generation-secondary" onClick={pauseAfterCurrent}><Pause size={14}/> Pause after current</button>}
-        <button type="button" className="image-generation-button image-generation-secondary" disabled={!completed.length || isExporting} onClick={() => void downloadZip()}><Download size={14}/>{isExporting ? "Packing…" : `Export ${completed.length} PNGs`}</button>
+        <button type="button" className="image-generation-button image-generation-secondary" disabled={!completed.length || isExporting} onClick={() => void downloadZip()}><Download size={14}/>{isExporting ? "Packing…" : `Download all ${completed.length} images (ZIP)`}</button>
       </div>
       {isRunning && <div className="image-generation-run-status"><LoaderCircle className="image-generation-spin" size={15}/> Active workers will each finish their current image before pausing.</div>}
       {!!jobs.length && <div className="image-generation-counts">

@@ -12,7 +12,7 @@ The **Image generation** page accepts a GridSplit image-batch JSON file and dist
 
 The notebook defaults to Hugging Face's SDXL base model with the Euler ancestral scheduler and FP16 inference. To use a style LoRA, edit `GRIDSPLIT_LORA_ID` and its revision in the notebook before starting it. Use identical settings in every Colab session in one batch. The site compares worker profiles and pauses if they differ.
 
-Colab runtime creation and sign-in remain manual. The user must start a notebook in each account and paste its temporary tunnel URL; GridSplit automatically assigns image jobs among the connected workers after **Start all** is clicked.
+Colab runtime creation and sign-in remain manual. Start one T4 notebook in each account and paste each temporary tunnel URL. Once workers match, paste or open the JSON batch and choose **Generate batch with N workers**; GridSplit adds it to the queue and automatically assigns one image at a time. **Start all** remains available for batches you previously queued.
 
 ## Batch JSON format
 
@@ -45,7 +45,7 @@ Use **Load example JSON** in the page, or provide a UTF-8 JSON file with this sh
 - Each complete prompt/settings/seed combination has a stable SHA-256 job ID. Importing the same JSON again skips jobs already in the local library.
 - The queue gives each worker one image at a time; distinct workers run in parallel. A browser lock prevents a second GridSplit tab from starting the same queue simultaneously.
 - Each Colab worker caches a submitted job ID and returns its existing status/output if the same job is requested again. If a tunnel drops after submission, GridSplit marks that job uncertain and checks only the original worker. It never automatically sends an uncertain job to another worker.
-- PNG bytes and job metadata are stored in browser IndexedDB. The optional **Add to project** action also stores an image in a selected project's production sequence. Use **Export PNGs** to create a portable ZIP; browser data is not synchronized between devices.
+- PNG bytes and job metadata are stored in browser IndexedDB. The optional **Add to project** action also stores an image in a selected project's production sequence. Use **Download all images (ZIP)** to save every completed PNG and a manifest in one click; browser data is not synchronized between devices.
 - The style guide, prompts, negative prompt, image size, steps, guidance scale and seed are sent through the selected HTTPS Quick Tunnel. GridSplit sends no account credentials or model files.
 
 Matching worker profiles, seeds, prompt style and generation settings keep a batch on one shared configuration. Diffusion output may still vary slightly between hardware or software builds; the page blocks a batch when the workers report different profiles.
