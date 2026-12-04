@@ -3,6 +3,9 @@
   "functions": {
     "api/audio-proxy.js": {
       "maxDuration": 300
+    },
+    "api/image-proxy.js": {
+      "maxDuration": 60
     }
   }
 }
