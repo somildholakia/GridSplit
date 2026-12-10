@@ -187,7 +187,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     const result = await enqueueJsonBatch(source);
     if (!result) return;
     const skipped = result.total - result.inserted;
-    setNotice(`${result.inserted} unique image${result.inserted === 1 ? "" : "s"} added to the queue${skipped ? `; ${skipped} duplicate request${skipped === 1 ? "" : "s"} skipped` : ""}.`);
+    setNotice(`Split the JSON into ${result.total} image job${result.total === 1 ? "" : "s"}; ${result.inserted} unique job${result.inserted === 1 ? " was" : "s were"} added to the queue${skipped ? ` and ${skipped} duplicate request${skipped === 1 ? " was" : "s were"} skipped` : ""}.`);
   };
 
   const generateJsonBatch = async () => {
@@ -579,7 +579,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     </section>
 
     <section className="image-generation-step-card">
-      <div className="image-generation-step-title"><span>02</span><div><h2>Paste the complete JSON batch</h2><p>One global style guide and one shared quality profile keep the batch visually consistent. Use a different seed for every image.</p></div><FileJson size={19}/></div>
+      <div className="image-generation-step-title"><span>02</span><div><h2>Paste the complete story JSON</h2><p>GridSplit splits image, page, or scene entries into separate jobs. Each job gets the same manhwa page style and multiple panels in one image; panel arrays become ordered panels on that page.</p></div><FileJson size={19}/></div>
       <div className="image-generation-json-actions">
         <button type="button" className="image-generation-button image-generation-secondary" onClick={() => setJsonText(IMAGE_BATCH_EXAMPLE)}><FileJson size={14}/> Load example JSON</button>
         <label className="image-generation-button image-generation-secondary image-generation-file-button"><Upload size={14}/> Open JSON file<input type="file" accept=".json,application/json,text/json" onChange={(event) => {
@@ -590,15 +590,15 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
         <button type="button" className="image-generation-button image-generation-secondary" onClick={() => downloadBlob(new Blob([IMAGE_BATCH_EXAMPLE], { type: "application/json" }), "gridsplit-image-batch-example.json")}><Download size={14}/> Example file</button>
       </div>
       <textarea className="image-generation-json-input" value={jsonText} onChange={(event) => setJsonText(event.target.value)}
-        placeholder={'Paste JSON with format "gridsplit-image-batch", version 1, a shared styleGuide, settings, and an images array.'}
+        placeholder={'Paste one complete JSON file: a gridsplit-image-batch, an array of image entries, or an object with images/pages/scenes/prompts. Each entry becomes one image job.'}
         aria-label="Paste complete image generation JSON" spellCheck={false}/>
       <div className="image-generation-json-footer"><span>Supports {MAX_IMAGE_JOBS} prompts per batch · images stay in this browser after download from Colab.</span>
         <div className="image-generation-json-footer-actions">
-          <button type="button" className="image-generation-button image-generation-primary" disabled={!jsonText.trim() || isRunning || !consistentWorkers.length || !profilesMatch} onClick={() => void generateJsonBatch()}><Play size={14}/> Generate batch with {consistentWorkers.length} worker{consistentWorkers.length === 1 ? "" : "s"}</button>
-          <button type="button" className="image-generation-button image-generation-secondary" disabled={!jsonText.trim() || isRunning} onClick={() => void addJsonToQueue()}><Plus size={14}/> Add to queue</button>
+          <button type="button" className="image-generation-button image-generation-primary" disabled={!jsonText.trim() || isRunning || !consistentWorkers.length || !profilesMatch} onClick={() => void generateJsonBatch()}><Play size={14}/> Split JSON &amp; generate with {consistentWorkers.length} worker{consistentWorkers.length === 1 ? "" : "s"}</button>
+          <button type="button" className="image-generation-button image-generation-secondary" disabled={!jsonText.trim() || isRunning} onClick={() => void addJsonToQueue()}><Plus size={14}/> Split JSON &amp; add to queue</button>
         </div>
       </div>
-      <details className="image-generation-json-help"><summary>Required JSON structure</summary><pre>{IMAGE_BATCH_EXAMPLE}</pre></details>
+      <div className="image-generation-json-help"><p>Accepted collections: <code>images</code>, <code>pages</code>, <code>scenes</code>, <code>shots</code>, <code>prompts</code>, <code>storyboard</code>, or a root array. Use a <code>panels</code> array on an entry to describe the panels that belong together in one generated page. The shared manhwa style is applied automatically.</p><details><summary>View a complete example JSON file</summary><pre>{IMAGE_BATCH_EXAMPLE}</pre></details></div>
     </section>
 
     <section className="image-generation-step-card image-generation-queue-card">

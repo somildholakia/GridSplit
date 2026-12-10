@@ -18,29 +18,42 @@ You can paste another tunnel URL and choose **Add live workers** while images ar
 
 ## Batch JSON format
 
-Use **Load example JSON** in the page, or provide a UTF-8 JSON file with this shape:
+Paste a complete JSON file or choose **Open JSON file**. GridSplit splits each entry into one queued image job. It accepts the standard `gridsplit-image-batch` format, a root array, or an object with an `images`, `pages`, `scenes`, `shots`, `prompts`, `storyboard`, or `frames` array. Each entry can use `prompt`, `description`, `scene`, or `imagePrompt` for its visual prompt.
+
+Every job receives a shared full-color Korean manhwa page style with a Japanese manga book layout: one complete image with multiple sequential panels, consistent character design, clean gutters, expressive acting and cinematic lighting. An entry's `panels` list is combined into one output page in the listed order; the page prompt tells the model to use exactly that many panels. Without a `panels` list, the model is instructed to create a 3–5 panel page. A shared `styleGuide` can add details such as character appearance, palette and setting; the default page style stays in place.
+
+For example:
 
 ```json
 {
   "format": "gridsplit-image-batch",
   "version": 1,
-  "styleGuide": "Keep character design, linework, palette and lighting consistent across these cinematic story frames.",
+  "styleGuide": "Keep the same young courier with short black hair, a red scarf, and a dark coat throughout the story.",
   "settings": {
     "width": 1024,
     "height": 1024,
     "steps": 32,
     "guidanceScale": 5.5,
-    "negativePrompt": "low quality, blurry, distorted anatomy, text, watermark",
+    "negativePrompt": "low quality, blurry, distorted anatomy, single-panel illustration, duplicated panels, broken panel gutters, random letters, watermark",
     "seed": 41000
   },
   "images": [
-    { "id": "scene-001", "prompt": "A courier waits in a rain-soaked alley at midnight, wide establishing shot." },
-    { "id": "scene-002", "prompt": "The courier notices a glowing letter beneath a streetlamp, medium shot." }
+    {
+      "id": "page-001",
+      "prompt": "The courier discovers a glowing letter in a rain-soaked alley at midnight.",
+      "panels": [
+        "Wide view of the narrow neon alley as the courier walks alone through heavy rain.",
+        "The courier notices a sealed letter glowing beneath a streetlamp.",
+        "Close view of the courier reaching toward the letter as blue light reflects in their eyes.",
+        "The letter opens by itself, revealing a strange symbol while the courier recoils."
+      ]
+    },
+    { "id": "page-002", "prompt": "The courier follows the mysterious symbol toward a hidden doorway." }
   ]
 }
 ```
 
-`settings.seed` supplies a reproducible sequence of distinct seeds. An individual image may specify its own `seed`. Width and height must be multiples of 64, between 512 and 1536, and remain within the worker's pixel limit. Steps range from 12 to 60. Up to 500 prompts can be imported at once.
+`settings.seed` supplies a reproducible sequence of distinct seeds. An individual image may specify its own `seed`. Width and height must be multiples of 64, between 512 and 1536, and remain within the worker's pixel limit. Steps range from 12 to 60. Up to 500 image entries can be imported at once; each `panels` list supports up to 12 descriptions.
 
 ## Queue, duplicate handling and storage
 
