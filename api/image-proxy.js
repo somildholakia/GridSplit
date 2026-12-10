@@ -57,6 +57,7 @@ function readRequest(req, method) {
 function allowedPath(method, path) {
   if (method === "GET" && path === "/v1/images/health") return true;
   if (method === "POST" && path === "/v1/images/jobs") return true;
+  if (method === "POST" && path === "/v1/images/drive/uploads") return true;
   return method === "GET" && /^\/v1\/images\/jobs\/[a-f0-9]{64}(?:\/image)?$/.test(path);
 }
 

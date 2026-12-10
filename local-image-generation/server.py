@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import base64
+import binascii
 import json
 import os
 import queue
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -29,8 +32,15 @@ MAX_PROMPT_LENGTH = 10_000
 MAX_STYLE_LENGTH = 3_000
 MAX_NEGATIVE_LENGTH = 3_000
 MAX_OUTPUT_BYTES = 30 * 1024 * 1024
+MAX_DRIVE_CHUNK_BYTES = 1_000_000
+MAX_DRIVE_UPLOADS = 8
 JOB_ID_RE = re.compile(r"^[a-f0-9]{64}$")
+UPLOAD_ID_RE = re.compile(r"^[a-f0-9]{64}$")
+DRIVE_FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _().-]{0,79}$")
+DRIVE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _().-]{0,159}\.png$")
 OUTPUT_DIR = Path("/content/gridsplit-image-worker").resolve()
+UPLOAD_DIR = Path("/content/gridsplit-image-uploads").resolve()
+DRIVE_ROOT = Path("/content/drive/MyDrive").resolve()
 MODEL_ID = os.environ.get("GRIDSPLIT_MODEL_ID", "stabilityai/stable-diffusion-xl-base-1.0").strip()
 MODEL_REVISION = os.environ.get("GRIDSPLIT_MODEL_REVISION", "main").strip()
 LORA_ID = os.environ.get("GRIDSPLIT_LORA_ID", "").strip()
@@ -40,6 +50,8 @@ LORA_SCALE = float(os.environ.get("GRIDSPLIT_LORA_SCALE", "0.8"))
 WORKER_ID = uuid.uuid4().hex
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.RLock()
+DRIVE_UPLOADS: dict[str, dict[str, Any]] = {}
+DRIVE_UPLOADS_LOCK = threading.RLock()
 GENERATION_QUEUE: queue.Queue[str] = queue.Queue()
 PIPELINE: StableDiffusionXLPipeline | None = None
 PROFILE: dict[str, str] = {}
@@ -236,13 +248,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json(self) -> Any:
+    def _read_json(self, max_bytes: int = MAX_BODY_BYTES) -> Any:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise ValueError("Invalid Content-Length header.")
-        if length <= 0 or length > MAX_BODY_BYTES:
-            raise ValueError("Image job request must be smaller than 64 KB.")
+        if length <= 0 or length > max_bytes:
+            raise ValueError("The image worker request is empty or too large.")
         try:
             return json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -266,6 +278,7 @@ class Handler(BaseHTTPRequestHandler):
                 "profile": PROFILE,
                 "gpuName": GPU_NAME,
                 "queued": GENERATION_QUEUE.qsize(),
+                "driveMounted": os.path.ismount("/content/drive") and DRIVE_ROOT.is_dir(),
             })
         match = re.fullmatch(r"/v1/images/jobs/([a-f0-9]{64})(/image)?", path)
         if not match:
@@ -306,7 +319,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         if not self._host_allowed():
             return self._send_json(403, {"error": "Unexpected Host header."})
-        if urlparse(self.path).path != "/v1/images/jobs":
+        path = urlparse(self.path).path
+        if path == "/v1/images/drive/uploads":
+            return self._upload_drive_chunk()
+        if path != "/v1/images/jobs":
             return self._send_json(404, {"error": "Unknown image worker endpoint."})
         try:
             payload = self._read_json()
@@ -339,11 +355,150 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._send_json(500, {"error": "The image job could not be queued."})
 
+    def _upload_drive_chunk(self) -> None:
+        try:
+            if not os.path.ismount("/content/drive") or not DRIVE_ROOT.is_dir():
+                raise ValueError("Mount Google Drive in the Colab notebook before exporting images.")
+            payload = self._read_json(max_bytes=1_500_000)
+            if not isinstance(payload, dict):
+                raise ValueError("Drive upload must be a JSON object.")
+            if payload.get("workerId") != WORKER_ID:
+                raise ValueError("The connected Colab worker changed. Check the tunnel and retry the export.")
+
+            upload_id = payload.get("uploadId")
+            folder_name = payload.get("folderName")
+            file_name = payload.get("fileName")
+            expected_sha256 = payload.get("sha256")
+            total_bytes = payload.get("totalBytes")
+            total_chunks = payload.get("totalChunks")
+            chunk_index = payload.get("chunkIndex")
+            chunk_data = payload.get("chunkData")
+            if not isinstance(upload_id, str) or not UPLOAD_ID_RE.fullmatch(upload_id):
+                raise ValueError("Invalid image upload ID.")
+            if not isinstance(folder_name, str) or not DRIVE_FOLDER_RE.fullmatch(folder_name):
+                raise ValueError("Use a folder name with 1–80 letters, numbers, spaces, dots, underscores, parentheses or hyphens.")
+            if not isinstance(file_name, str) or not DRIVE_FILENAME_RE.fullmatch(file_name):
+                raise ValueError("The image file name is invalid.")
+            if not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
+                raise ValueError("Invalid PNG checksum.")
+            if type(total_bytes) is not int or not 8 <= total_bytes <= MAX_OUTPUT_BYTES:
+                raise ValueError("PNG must be between 8 bytes and 30 MB.")
+            expected_chunks = (total_bytes + MAX_DRIVE_CHUNK_BYTES - 1) // MAX_DRIVE_CHUNK_BYTES
+            if type(total_chunks) is not int or total_chunks != expected_chunks:
+                raise ValueError("Image chunk count does not match the file size.")
+            if type(chunk_index) is not int or not 0 <= chunk_index < total_chunks:
+                raise ValueError("Invalid image chunk number.")
+            if not isinstance(chunk_data, str):
+                raise ValueError("Image chunk data must be base64 text.")
+            try:
+                chunk = base64.b64decode(chunk_data, validate=True)
+            except (binascii.Error, ValueError):
+                raise ValueError("Image chunk is not valid base64 data.") from None
+            expected_chunk_size = min(MAX_DRIVE_CHUNK_BYTES, total_bytes - chunk_index * MAX_DRIVE_CHUNK_BYTES)
+            if len(chunk) != expected_chunk_size:
+                raise ValueError("Image chunk size does not match the requested chunk.")
+
+            folder = (DRIVE_ROOT / folder_name).resolve()
+            if folder.parent != DRIVE_ROOT:
+                raise ValueError("The selected destination must be a folder directly inside My Drive.")
+            target = folder / file_name
+            temp_path = UPLOAD_DIR / f"{upload_id}.part"
+            metadata = {
+                "folder": str(folder),
+                "fileName": file_name,
+                "totalBytes": total_bytes,
+                "totalChunks": total_chunks,
+                "sha256": expected_sha256,
+                "nextChunk": 0,
+                "path": str(temp_path),
+                "createdAt": time.time(),
+            }
+
+            with DRIVE_UPLOADS_LOCK:
+                for stale_id, stale in list(DRIVE_UPLOADS.items()):
+                    if time.time() - stale["createdAt"] > 6 * 60 * 60:
+                        Path(stale["path"]).unlink(missing_ok=True)
+                        del DRIVE_UPLOADS[stale_id]
+                state = DRIVE_UPLOADS.get(upload_id)
+                if state is None:
+                    if chunk_index != 0:
+                        raise ValueError("Start the Drive upload with its first image chunk.")
+                    if len(DRIVE_UPLOADS) >= MAX_DRIVE_UPLOADS:
+                        raise ValueError("This Colab worker has too many incomplete Drive uploads. Retry after the current export finishes.")
+                    if target.exists() and target.is_file() and _sha256_file(target) == expected_sha256:
+                        return self._send_json(200, {"status": "already-exists", "fileName": file_name, "nextChunk": total_chunks})
+                    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+                    temp_path.unlink(missing_ok=True)
+                    temp_path.touch()
+                    DRIVE_UPLOADS[upload_id] = metadata
+                    state = metadata
+                else:
+                    if any(state[key] != metadata[key] for key in ("folder", "fileName", "totalBytes", "totalChunks", "sha256")):
+                        raise ValueError("This upload ID is already active for a different file or Drive folder.")
+                    state["createdAt"] = time.time()
+
+                next_chunk = state["nextChunk"]
+                if chunk_index < next_chunk:
+                    return self._send_json(200, {"status": "uploading", "fileName": file_name, "nextChunk": next_chunk})
+                if chunk_index != next_chunk:
+                    raise ValueError("Image chunks arrived out of order.")
+                with temp_path.open("ab") as output:
+                    output.write(chunk)
+                state["nextChunk"] += 1
+                next_chunk = state["nextChunk"]
+                if next_chunk < total_chunks:
+                    return self._send_json(200, {"status": "uploading", "fileName": file_name, "nextChunk": next_chunk})
+
+                if temp_path.stat().st_size != total_bytes or _sha256_file(temp_path) != expected_sha256:
+                    temp_path.unlink(missing_ok=True)
+                    del DRIVE_UPLOADS[upload_id]
+                    raise ValueError("The received PNG failed its size or checksum check.")
+                with temp_path.open("rb") as image_file:
+                    if image_file.read(8) != b"\x89PNG\r\n\x1a\n":
+                        temp_path.unlink(missing_ok=True)
+                        del DRIVE_UPLOADS[upload_id]
+                        raise ValueError("Only valid PNG image data can be exported to Drive.")
+
+                folder.mkdir(parents=True, exist_ok=True)
+                destination = target
+                suffix = 2
+                while destination.exists():
+                    if destination.is_file() and _sha256_file(destination) == expected_sha256:
+                        temp_path.unlink(missing_ok=True)
+                        del DRIVE_UPLOADS[upload_id]
+                        return self._send_json(200, {"status": "already-exists", "fileName": destination.name, "nextChunk": total_chunks})
+                    destination = folder / f"{Path(file_name).stem} ({suffix}).png"
+                    suffix += 1
+                drive_temp = folder / f".{destination.name}.{upload_id}.tmp"
+                try:
+                    shutil.copyfile(temp_path, drive_temp)
+                    if _sha256_file(drive_temp) != expected_sha256:
+                        raise OSError("Drive copy failed checksum verification.")
+                    os.replace(drive_temp, destination)
+                finally:
+                    drive_temp.unlink(missing_ok=True)
+                    temp_path.unlink(missing_ok=True)
+                    DRIVE_UPLOADS.pop(upload_id, None)
+                return self._send_json(200, {"status": "completed", "fileName": destination.name, "nextChunk": total_chunks})
+        except ValueError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        except OSError:
+            return self._send_json(503, {"error": "Google Drive could not save the PNG. Confirm the Drive mount is active and the account has available storage."})
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 
 def main() -> None:
     if not 0 <= LORA_SCALE <= 2:
         raise ValueError("GRIDSPLIT_LORA_SCALE must be between 0 and 2.")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     _load_pipeline()
     threading.Thread(target=_image_worker, name="gridsplit-image-worker", daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)

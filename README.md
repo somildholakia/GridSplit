@@ -35,9 +35,9 @@ GridSplit Studio is a local-first workspace for preparing scripts and storyboard
 ### Image Generation Studio
 - Download a GridSplit Colab image-worker notebook and connect one or more temporary Cloudflare Quick Tunnels.
 - Paste a complete `gridsplit-image-batch` JSON file with a shared style guide, quality settings, image prompts and per-image seeds, then generate directly across connected workers with one click.
-- Check all workers, compare model/runtime profiles, then generate images in parallel with one active job per worker.
+- Check all workers, compare model/runtime profiles, then generate images in parallel with one active job per worker. Add a matching Colab tunnel during generation; GridSplit rebalances the remaining queue across the enlarged worker pool.
 - Stable job fingerprints, saved queue state, worker-side idempotency and no automatic reassignment of uncertain work prevent duplicate job submissions.
-- Keep generated PNGs in a local IndexedDB library, download all completed images as a ZIP with one click, or add them to a selected project's production image sequence.
+- Keep generated PNGs in a local IndexedDB library, download all completed images as a ZIP, export them directly to a folder in a connected Colab account's mounted Google Drive, or add them to a selected project's production image sequence.
 - Images are generated on the user's Colab GPU. The default notebook loads the public SDXL base checkpoint; model weights are not bundled with GridSplit. See [the setup and JSON guide](docs/IMAGE_GENERATION.md).
 
 ### Media timing and subtitles (M17–M19)
@@ -123,7 +123,7 @@ GridSplit first finds horizontal image bands, then analyses each band independen
 
 ## Privacy and storage
 
-Images, scripts and imported media are processed locally by default. Studio project metadata and temporary Colab tunnel URLs are saved in the current browser's localStorage; image, generated-audio and music/SFX blobs are kept in IndexedDB. If a user explicitly connects a temporary remote GPU TTS endpoint, selected narration/dialogue text is sent over HTTPS for synthesis. If a user explicitly starts remote image generation, the image prompts, shared style guide, negative prompt and generation settings are sent over HTTPS to the selected Colab workers; returned PNGs remain in the browser's IndexedDB. These stores are not synced between browsers or devices. JSON backup is metadata-only. Production Studio can export a media-inclusive .gridsplit.zip with editable project data, original images, generated WAVs, imported audio, measured synchronization metadata and SRT/VTT subtitles; restore recreates a new local project after checksum validation.
+Images, scripts and imported media are processed locally by default. Studio project metadata and temporary Colab tunnel URLs are saved in the current browser's localStorage; image, generated-audio and music/SFX blobs are kept in IndexedDB. If a user explicitly connects a temporary remote GPU TTS endpoint, selected narration/dialogue text is sent over HTTPS for synthesis. If a user explicitly starts remote image generation, the image prompts, shared style guide, negative prompt and generation settings are sent over HTTPS to the selected Colab workers; returned PNGs remain in the browser's IndexedDB. If a user explicitly exports images to Drive, completed PNGs are sent in chunks through the GridSplit image proxy to the selected Colab worker, which writes them into the mounted account's My Drive and removes temporary upload chunks. These stores are not synced between browsers or devices. JSON backup is metadata-only. Production Studio can export a media-inclusive .gridsplit.zip with editable project data, original images, generated WAVs, imported audio, measured synchronization metadata and SRT/VTT subtitles; restore recreates a new local project after checksum validation.
 
 ## Scope and roadmap
 
