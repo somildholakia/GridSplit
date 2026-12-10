@@ -1,5 +1,5 @@
 export const IMAGE_BATCH_FORMAT = "gridsplit-image-batch" as const;
-export const MAX_IMAGE_JOBS = 500;
+export const MAX_IMAGE_JOBS = 5_000;
 export const MAX_IMAGE_PANELS = 12;
 
 export const DEFAULT_MANHWA_STYLE_GUIDE = "Full-color Korean manhwa page in Japanese manga book layout: every output is one complete image with multiple sequential comic panels, typically 3–5 unless the JSON lists an exact panel count. Use clear gutters, top-to-bottom reading order, varied cinematic framing, and consistent character faces, outfits, colors, and linework across every panel and page. Use polished inked illustration, expressive acting, detailed backgrounds, a controlled palette, and cinematic lighting. Keep content inside the page margins; avoid single-frame illustrations.";
