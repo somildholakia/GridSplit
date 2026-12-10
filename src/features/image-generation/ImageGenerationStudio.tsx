@@ -34,6 +34,10 @@ function filenameFor(job: ImageGenerationJob, index: number): string {
   return `${String(index + 1).padStart(4, "0")}-${safe}.png`;
 }
 
+function filenameForZip(index: number): string {
+  return `${index + 1}.png`;
+}
+
 function filenameForDrive(job: ImageGenerationJob, index: number): string {
   const safe = job.inputId.replace(/[^a-z0-9_-]+/gi, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "image";
   return `${String(index + 1).padStart(4, "0")}-${safe}-${job.id.slice(0, 10)}.png`;
@@ -457,11 +461,11 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
       const imageFolder = zip.folder("gridsplit-generated-images");
       if (!imageFolder) throw new Error("Could not create the image export.");
       const manifest = completed.map((job, index) => ({
-        order: index + 1, fileName: filenameFor(job, index), inputId: job.inputId, prompt: job.prompt,
+        order: index + 1, fileName: filenameForZip(index), inputId: job.inputId, prompt: job.prompt,
         seed: job.seed, width: job.width, height: job.height, steps: job.steps, guidanceScale: job.guidanceScale,
         worker: job.workerLabel, generatedAt: job.updatedAt,
       }));
-      completed.forEach((job, index) => imageFolder.file(filenameFor(job, index), job.image as Blob));
+      completed.forEach((job, index) => imageFolder.file(filenameForZip(index), job.image as Blob));
       imageFolder.file("manifest.json", JSON.stringify({ format: "gridsplit-generated-images", version: 1, images: manifest }, null, 2));
       const blob = await zip.generateAsync({ type: "blob", compression: "STORE" });
       downloadBlob(blob, "gridsplit-generated-images.zip");
