@@ -53,7 +53,7 @@ For example:
 }
 ```
 
-`settings.seed` supplies a reproducible sequence of distinct seeds. An individual image may specify its own `seed`. Width and height must be multiples of 64, between 512 and 1536, and remain within the worker's pixel limit. Steps range from 12 to 60. Up to 500 image entries can be imported at once; each `panels` list supports up to 12 descriptions.
+`settings.seed` supplies a reproducible sequence of distinct seeds. An individual image may specify its own `seed`. Width and height must be multiples of 64, between 512 and 1536, and remain within the worker's pixel limit. Steps range from 12 to 60. Up to 5,000 image entries can be imported in one batch; each `panels` list supports up to 12 descriptions.
 
 ## Queue, duplicate handling and storage
 
