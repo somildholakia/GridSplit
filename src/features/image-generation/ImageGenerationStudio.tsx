@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import JSZip from "jszip";
-import { AlertCircle, Check, CircleAlert, CircleCheck, Download, FileJson, Images, LoaderCircle, Pause, Play, Plus, RefreshCw, Server, ShieldCheck, Trash2, Upload, Wifi, X } from "lucide-react";
+import { AlertCircle, Check, CircleAlert, CircleCheck, CloudUpload, Download, FileJson, Images, LoaderCircle, Pause, Play, Plus, RefreshCw, Server, ShieldCheck, Trash2, Upload, Wifi, X } from "lucide-react";
 import type { StudioProject } from "../../lib/projectStore";
 import { createImageJobs, IMAGE_BATCH_EXAMPLE, MAX_IMAGE_JOBS, parseImageBatchJson, type ImageGenerationJob } from "./imageJobs";
 import { addImageJobs, deleteImageJob, listImageJobs, updateImageJob } from "./imageGenerationStore";
-import { checkImageWorker, downloadGeneratedImage, readImageJob, submitImageJob, type ImageWorkerHealth } from "./imageWorker";
+import { checkImageWorker, downloadGeneratedImage, readImageJob, submitImageJob, uploadImageToDrive, type ImageWorkerHealth } from "./imageWorker";
 import { downloadImageGenerationNotebook } from "./colabNotebook";
 import "./image-generation.css";
 
@@ -15,6 +15,7 @@ type Props = {
 };
 
 const TUNNELS_KEY = "gridsplit.image-generation.tunnels.v1";
+const DRIVE_FOLDER_KEY = "gridsplit.image-generation.drive-folder.v1";
 const delay = (milliseconds: number) => new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 const localTime = () => new Date().toISOString();
 
@@ -33,6 +34,11 @@ function filenameFor(job: ImageGenerationJob, index: number): string {
   return `${String(index + 1).padStart(4, "0")}-${safe}.png`;
 }
 
+function filenameForDrive(job: ImageGenerationJob, index: number): string {
+  const safe = job.inputId.replace(/[^a-z0-9_-]+/gi, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "image";
+  return `${String(index + 1).padStart(4, "0")}-${safe}-${job.id.slice(0, 10)}.png`;
+}
+
 function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -42,20 +48,34 @@ function downloadBlob(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
+function readSavedDriveFolder(): string {
+  try { return localStorage.getItem(DRIVE_FOLDER_KEY) || "GridSplit Images"; }
+  catch { return "GridSplit Images"; }
+}
+
 export default function ImageGenerationStudio({ projects, onAddToProject }: Props) {
   const [jobs, setJobs] = useState<ImageGenerationJob[]>([]);
   const [tunnels, setTunnels] = useState<Tunnel[]>(readSavedTunnels);
   const [jsonText, setJsonText] = useState("");
   const [tunnelDraft, setTunnelDraft] = useState("");
   const [targetProjectId, setTargetProjectId] = useState("");
+  const [driveFolderName, setDriveFolderName] = useState(readSavedDriveFolder);
+  const [driveWorkerId, setDriveWorkerId] = useState("");
   const [notice, setNotice] = useState("");
   const [isChecking, setIsChecking] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [isDriveExporting, setIsDriveExporting] = useState(false);
   const [isAdding, setIsAdding] = useState<string | null>(null);
+  const [driveProgress, setDriveProgress] = useState<{ imageIndex: number; totalImages: number; fileName: string; chunkIndex: number; totalChunks: number } | null>(null);
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
   const stopAfterCurrentRef = useRef(false);
   const runningRef = useRef(false);
+  const eligibleWorkersRef = useRef<Tunnel[]>([]);
+  const queueWakeRef = useRef<() => void>(() => {});
+  const pendingQueueRef = useRef<ImageGenerationJob[]>([]);
+  const scheduledJobIdsRef = useRef(new Set<string>());
+  const runProfileIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -90,6 +110,11 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
   }, [tunnels]);
 
   useEffect(() => {
+    try { localStorage.setItem(DRIVE_FOLDER_KEY, driveFolderName); }
+    catch { /* Keep the folder field usable for this tab if browser storage is full. */ }
+  }, [driveFolderName]);
+
+  useEffect(() => {
     let active = true;
     const urls: Record<string, string> = {};
     for (const job of jobs) if (job.status === "completed" && job.image) urls[job.id] = URL.createObjectURL(job.image);
@@ -100,23 +125,46 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
   const activeProjects = useMemo(() => projects.filter((project) => !project.archived), [projects]);
   const completed = useMemo(() => jobs.filter((job) => job.status === "completed" && job.image), [jobs]);
   const queued = jobs.filter((job) => job.status === "queued");
-  const readyTunnels = tunnels.filter((tunnel) => tunnel.health?.ready && !tunnel.error);
-  const profileIds = new Set(readyTunnels.map((tunnel) => tunnel.health?.profileId).filter(Boolean));
-  const duplicateWorkerIds = new Set(readyTunnels.map((tunnel) => tunnel.health?.workerId)
-    .filter((workerId, index, all) => Boolean(workerId) && all.indexOf(workerId) !== index));
-  const consistentWorkers = profileIds.size === 1 && duplicateWorkerIds.size === 0
-    ? readyTunnels : [];
+  const readyTunnels = useMemo(() => tunnels.filter((tunnel) => tunnel.health?.ready && !tunnel.error), [tunnels]);
+  const profileIds = useMemo(() => new Set(readyTunnels.map((tunnel) => tunnel.health?.profileId).filter(Boolean)), [readyTunnels]);
+  const duplicateWorkerIds = useMemo(() => new Set(readyTunnels.map((tunnel) => tunnel.health?.workerId)
+    .filter((workerId, index, all) => Boolean(workerId) && all.indexOf(workerId) !== index)), [readyTunnels]);
+  const consistentWorkers = useMemo(() => profileIds.size === 1 && duplicateWorkerIds.size === 0
+    ? readyTunnels : [], [readyTunnels, profileIds, duplicateWorkerIds]);
+  const driveWorkers = useMemo(() => readyTunnels.filter((tunnel) => tunnel.health?.driveMounted), [readyTunnels]);
   const profilesMatch = profileIds.size <= 1;
   const statusCounts = jobs.reduce<Record<string, number>>((counts, job) => {
     counts[job.status] = (counts[job.status] ?? 0) + 1;
     return counts;
   }, {});
 
+  useEffect(() => {
+    eligibleWorkersRef.current = consistentWorkers;
+    queueWakeRef.current();
+  }, [consistentWorkers]);
+
+  useEffect(() => {
+    if (!driveWorkers.some((tunnel) => tunnel.id === driveWorkerId)) {
+      setDriveWorkerId(driveWorkers[0]?.id ?? "");
+    }
+  }, [driveWorkers, driveWorkerId]);
+
   const persistJob = async (job: ImageGenerationJob) => {
     const next = { ...job, updatedAt: localTime() };
     await updateImageJob(next);
     setJobs((current) => current.map((item) => item.id === next.id ? next : item));
     return next;
+  };
+
+  const appendNewQueuedJobs = (stored: ImageGenerationJob[]) => {
+    if (!runningRef.current) return;
+    for (const job of stored) {
+      if (job.status === "queued" && !scheduledJobIdsRef.current.has(job.id)) {
+        scheduledJobIdsRef.current.add(job.id);
+        pendingQueueRef.current.push(job);
+      }
+    }
+    queueWakeRef.current();
   };
 
   const enqueueJsonBatch = async (source: string) => {
@@ -127,6 +175,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
       const inserted = await addImageJobs(generated);
       const currentJobs = await listImageJobs();
       setJobs(currentJobs);
+      appendNewQueuedJobs(currentJobs);
       return { inserted, total: generated.length, jobs: currentJobs };
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not add the image JSON to the queue.");
@@ -138,7 +187,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     const result = await enqueueJsonBatch(source);
     if (!result) return;
     const skipped = result.total - result.inserted;
-    setNotice(`${result.inserted} unique image${result.inserted === 1 ? "" : "s"} added to the queue${skipped ? `; ${skipped} duplicate request${skipped === 1 ? "" : "s"} skipped` : ""}.`);
+    setNotice(`Split the JSON into ${result.total} image job${result.total === 1 ? "" : "s"}; ${result.inserted} unique job${result.inserted === 1 ? " was" : "s were"} added to the queue${skipped ? ` and ${skipped} duplicate request${skipped === 1 ? " was" : "s were"} skipped` : ""}.`);
   };
 
   const generateJsonBatch = async () => {
@@ -158,7 +207,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     await startBatch(true);
   };
 
-  const addTunnelLines = () => {
+  const addTunnelLines = async () => {
     const entries = tunnelDraft.split(/[\n,\s]+/).map((value) => value.trim()).filter(Boolean);
     if (!entries.length) { setNotice("Paste one or more Colab Quick Tunnel URLs first."); return; }
     const existing = new Set(tunnels.map((tunnel) => tunnel.url.toLowerCase()));
@@ -174,12 +223,41 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
         const normalized = url.origin;
         if (existing.has(normalized.toLowerCase())) continue;
         existing.add(normalized.toLowerCase());
-        accepted.push({ id: crypto.randomUUID(), url: normalized, label: `Colab ${tunnels.length + accepted.length + 1}` });
+        accepted.push({ id: crypto.randomUUID(), url: normalized, label: `Colab ${tunnels.length + accepted.length + 1}`, checking: true });
       } catch (error) { rejected.push(`${entry}: ${error instanceof Error ? error.message : "invalid URL"}`); }
     }
-    if (accepted.length) setTunnels((current) => [...current, ...accepted]);
     setTunnelDraft("");
-    setNotice(`${accepted.length} worker${accepted.length === 1 ? "" : "s"} added${rejected.length ? `; ${rejected.length} URL${rejected.length === 1 ? "" : "s"} rejected` : ""}. ${rejected.slice(0, 2).join(" · ")}`);
+    if (!accepted.length) {
+      setNotice(`${rejected.length ? `${rejected.length} URL${rejected.length === 1 ? "" : "s"} rejected` : "Those tunnel URLs are already connected"}${rejected.length ? `: ${rejected.slice(0, 2).join(" · ")}` : "."}`);
+      return;
+    }
+
+    setTunnels((current) => [...current, ...accepted]);
+    setIsChecking(true);
+    setNotice(`Checking ${accepted.length} new Colab worker${accepted.length === 1 ? "" : "s"}…`);
+    const existingWorkerIds = new Set(tunnels.flatMap((tunnel) => tunnel.health?.workerId ? [tunnel.health.workerId] : []));
+    const requiredProfileId = runningRef.current ? runProfileIdRef.current : null;
+    const checked = await Promise.all(accepted.map(async (tunnel) => {
+      try {
+        const health = await checkImageWorker(tunnel.url);
+        if (existingWorkerIds.has(health.workerId)) {
+          return { ...tunnel, health, checking: false, error: "This URL points to a Colab worker that is already connected." };
+        }
+        existingWorkerIds.add(health.workerId);
+        if (requiredProfileId && health.profileId !== requiredProfileId) {
+          return { ...tunnel, health, checking: false, error: "This worker uses a different model profile from the active image batch." };
+        }
+        return { ...tunnel, health, checking: false, error: undefined };
+      } catch (error) {
+        return { ...tunnel, checking: false, error: error instanceof Error ? error.message : "Worker check failed." };
+      }
+    }));
+    const checkedById = new Map(checked.map((tunnel) => [tunnel.id, tunnel]));
+    setTunnels((current) => current.map((tunnel) => checkedById.get(tunnel.id) ?? tunnel));
+    setIsChecking(false);
+    const addedReady = checked.filter((tunnel) => tunnel.health?.ready && !tunnel.error).length;
+    queueWakeRef.current();
+    setNotice(`${addedReady} new worker${addedReady === 1 ? "" : "s"} ready${runningRef.current && addedReady ? "; remaining queued images are being balanced across the expanded worker pool while active images finish on their original notebooks" : ""}${rejected.length ? `; ${rejected.length} URL${rejected.length === 1 ? "" : "s"} rejected: ${rejected.slice(0, 2).join(" · ")}` : ""}.`);
   };
 
   const checkWorkers = async () => {
@@ -234,26 +312,30 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
       workerEndpoint: tunnel.url, workerLabel: tunnel.label, imageBytes: image.size, imageMimeType: image.type || "image/png", error: undefined });
   };
 
-  const runOne = async (job: ImageGenerationJob, tunnel: Tunnel) => {
+  const runOne = async (job: ImageGenerationJob, tunnel: Tunnel): Promise<boolean> => {
     const workerId = tunnel.health?.workerId;
-    if (!workerId) return;
+    if (!workerId) return false;
     const assigned = await persistJob({ ...job, status: "running", progress: 0, workerId,
       workerEndpoint: tunnel.url, workerLabel: tunnel.label, error: undefined });
     try {
       const accepted = await submitImageJob(tunnel.url, assigned, workerId);
       if (accepted.profileId && accepted.profileId !== tunnel.health?.profileId) {
         await persistJob({ ...assigned, status: "uncertain", error: "Worker profile changed after connection check. Check the original worker before retrying." });
-        return;
+        return false;
       }
       await pollJob(assigned, tunnel);
+      return true;
     } catch (error) {
       const message = error instanceof Error ? error.message : "The Colab worker stopped responding.";
       await persistJob({ ...assigned, status: "uncertain", error: `${message} Check this same worker before retrying; GridSplit will not assign this job elsewhere.` });
+      return false;
     }
   };
 
   const startBatch = async (allowFreshQueue = false) => {
     if (runningRef.current || !consistentWorkers.length || (!allowFreshQueue && !queued.length)) return;
+    eligibleWorkersRef.current = consistentWorkers;
+    runProfileIdRef.current = consistentWorkers[0]?.health?.profileId ?? null;
     if (typeof navigator !== "undefined" && navigator.locks) {
       try {
         await navigator.locks.request("gridsplit-image-generation-runner", { ifAvailable: true }, async (lock) => {
@@ -273,26 +355,68 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     setIsRunning(true);
     const workerErrors: string[] = [];
     try {
-      const pending = (await listImageJobs()).filter((job) => job.status === "queued");
-      let cursor = 0;
-      await Promise.allSettled(consistentWorkers.map(async (tunnel) => {
-        while (!stopAfterCurrentRef.current) {
-          const job = pending[cursor];
-          if (!job) break;
-          cursor += 1;
-          try { await runOne(job, tunnel); }
-          catch (error) {
-            workerErrors.push(`${tunnel.label}: ${error instanceof Error ? error.message : "local image storage failed"}`);
-            break;
-          }
+      pendingQueueRef.current = (await listImageJobs()).filter((job) => job.status === "queued");
+      scheduledJobIdsRef.current = new Set(pendingQueueRef.current.map((job) => job.id));
+      const assignmentCounts = new Map<string, number>();
+      const activeWorkerIds = new Set<string>();
+      const blockedWorkerIds = new Set<string>();
+      const activeTasks = new Map<string, Promise<void>>();
+      for (const tunnel of eligibleWorkersRef.current) {
+        if (tunnel.health?.workerId) assignmentCounts.set(tunnel.health.workerId, 0);
+      }
+
+      const dispatch = () => {
+        if (stopAfterCurrentRef.current) return;
+        const idleWorkers = eligibleWorkersRef.current
+          .filter((tunnel) => tunnel.health?.workerId && !activeWorkerIds.has(tunnel.health.workerId)
+            && !blockedWorkerIds.has(tunnel.health.workerId));
+        for (const tunnel of idleWorkers) {
+          const workerId = tunnel.health?.workerId;
+          if (workerId && !assignmentCounts.has(workerId)) assignmentCounts.set(workerId, 0);
         }
-      }));
+        while (pendingQueueRef.current.length && idleWorkers.length) {
+          idleWorkers.sort((left, right) => {
+            const leftCount = assignmentCounts.get(left.health?.workerId ?? "") ?? 0;
+            const rightCount = assignmentCounts.get(right.health?.workerId ?? "") ?? 0;
+            return leftCount - rightCount;
+          });
+          const tunnel = idleWorkers.shift();
+          const workerId = tunnel?.health?.workerId;
+          const job = pendingQueueRef.current.shift();
+          if (!tunnel || !workerId || !job) break;
+          activeWorkerIds.add(workerId);
+          assignmentCounts.set(workerId, (assignmentCounts.get(workerId) ?? 0) + 1);
+          const task = runOne(job, tunnel)
+            .then((workerAvailable) => {
+              if (!workerAvailable) blockedWorkerIds.add(workerId);
+            })
+            .catch((error: unknown) => {
+              blockedWorkerIds.add(workerId);
+              workerErrors.push(`${tunnel.label}: ${error instanceof Error ? error.message : "local image storage failed"}`);
+            })
+            .finally(() => {
+              activeWorkerIds.delete(workerId);
+              activeTasks.delete(workerId);
+              queueWakeRef.current();
+            });
+          activeTasks.set(workerId, task);
+        }
+      };
+
+      while (true) {
+        dispatch();
+        if (activeTasks.size === 0 && (stopAfterCurrentRef.current || pendingQueueRef.current.length === 0)) break;
+        await new Promise<void>((resolve) => { queueWakeRef.current = resolve; });
+      }
       setJobs(await listImageJobs());
     } catch (error) {
       workerErrors.push(error instanceof Error ? error.message : "Could not read or update the local image queue.");
     } finally {
       runningRef.current = false;
       setIsRunning(false);
+      runProfileIdRef.current = null;
+      pendingQueueRef.current = [];
+      scheduledJobIdsRef.current.clear();
     }
     setNotice(workerErrors.length ? `Some worker tasks stopped safely: ${workerErrors.join(" · ")}` : stopAfterCurrentRef.current
       ? "Paused after the images already assigned to active workers finished. Remaining images stay queued."
@@ -301,6 +425,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
 
   const pauseAfterCurrent = () => {
     stopAfterCurrentRef.current = true;
+    queueWakeRef.current();
     setNotice("No more images will be assigned. Jobs already running on Colab will finish and be saved.");
   };
 
@@ -345,6 +470,44 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     finally { setIsExporting(false); }
   };
 
+  const exportToDrive = async () => {
+    const tunnel = driveWorkers.find((item) => item.id === driveWorkerId) ?? driveWorkers[0];
+    if (!tunnel?.health?.workerId || !tunnel.health.driveMounted) {
+      setNotice("Connect a Colab worker with Google Drive mounted before exporting.");
+      return;
+    }
+    const folderName = driveFolderName.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9 _().-]{0,79}$/.test(folderName)) {
+      setNotice("Use a Drive folder name with 1–80 letters, numbers, spaces, dots, underscores, parentheses or hyphens.");
+      return;
+    }
+    setIsDriveExporting(true);
+    let saved = 0;
+    let alreadyThere = 0;
+    try {
+      const storedJobs = await listImageJobs();
+      const exportJobs = storedJobs.filter((job) => job.status === "completed" && job.image);
+      if (!exportJobs.length) { setNotice("There are no completed PNGs to save to Drive yet."); return; }
+      setJobs(storedJobs);
+      for (let index = 0; index < exportJobs.length; index += 1) {
+        const job = exportJobs[index];
+        const fileName = filenameForDrive(job, index);
+        setDriveProgress({ imageIndex: index + 1, totalImages: exportJobs.length, fileName,
+          chunkIndex: 0, totalChunks: Math.ceil((job.image?.size ?? 0) / 1_000_000) });
+        const result = await uploadImageToDrive(tunnel.url, tunnel.health.workerId, job.id, folderName, fileName, job.image as Blob,
+          (chunkIndex, totalChunks) => setDriveProgress({ imageIndex: index + 1, totalImages: exportJobs.length, fileName, chunkIndex, totalChunks }));
+        if (result.alreadyExists) alreadyThere += 1;
+        else saved += 1;
+      }
+      setNotice(`Saved ${saved} PNG${saved === 1 ? "" : "s"} to Google Drive → My Drive → ${folderName}${alreadyThere ? `; ${alreadyThere} identical file${alreadyThere === 1 ? " was" : "s were"} already there` : ""}.`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not save the completed PNGs to Google Drive.");
+    } finally {
+      setIsDriveExporting(false);
+      setDriveProgress(null);
+    }
+  };
+
   const addToProject = async (job: ImageGenerationJob) => {
     if (!targetProjectId || !job.image) return;
     setIsAdding(job.id);
@@ -373,7 +536,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
       <div>
         <div className="studio-eyebrow"><Images size={14}/> COLAB IMAGE WORKERS · LOCAL LIBRARY</div>
         <h1>Generate images <em>in batches.</em></h1>
-        <p>Paste your image JSON, connect one or more Colab tunnels, then start the whole queue. GridSplit assigns one image at a time to each ready worker and stores each PNG here.</p>
+        <p>Paste your image JSON and start the queue. You can add matching Colab notebooks at any point; GridSplit balances the remaining images across the larger worker pool while current images finish on their assigned notebooks.</p>
       </div>
       <button className="image-generation-button image-generation-download" type="button" onClick={downloadImageGenerationNotebook}>
         <Download size={15}/> Download Colab notebook
@@ -383,12 +546,12 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     {notice && <div className="image-generation-notice" role="status"><span>{notice}</span><button type="button" aria-label="Dismiss notice" onClick={() => setNotice("")}><X size={14}/></button></div>}
 
     <section className="image-generation-step-card">
-      <div className="image-generation-step-title"><span>01</span><div><h2>Connect Colab workers</h2><p>Run the downloaded notebook in each Colab session, then paste all tunnel URLs below, one per line.</p></div><Server size={19}/></div>
+      <div className="image-generation-step-title"><span>01</span><div><h2>Connect Colab workers</h2><p>Paste tunnel URLs one per line. During generation, add a new URL here and GridSplit will check it and rebalance queued images automatically.</p></div><Server size={19}/></div>
       <div className="image-generation-tunnel-add">
         <textarea value={tunnelDraft} onChange={(event) => setTunnelDraft(event.target.value)} rows={2}
           placeholder={"https://worker-one.trycloudflare.com\nhttps://worker-two.trycloudflare.com"}
           aria-label="Paste one or more Colab tunnel URLs" spellCheck={false}/>
-        <button type="button" className="image-generation-button" disabled={isChecking || isRunning} onClick={addTunnelLines}><Plus size={14}/> Add workers</button>
+        <button type="button" className="image-generation-button" disabled={isChecking} onClick={() => void addTunnelLines()}><Plus size={14}/> {isRunning ? "Add live workers" : "Add workers"}</button>
         <button type="button" className="image-generation-button image-generation-secondary" onClick={() => void checkWorkers()} disabled={!tunnels.length || isChecking || isRunning}>
           {isChecking ? <LoaderCircle className="image-generation-spin" size={14}/> : <RefreshCw size={14}/>} Check all
         </button>
@@ -397,11 +560,11 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
         {tunnels.map((tunnel) => <article key={tunnel.id} className="image-generation-worker">
           <div className="image-generation-worker-icon">{tunnel.checking ? <LoaderCircle className="image-generation-spin" size={16}/> : tunnel.error ? <CircleAlert size={16}/> : tunnel.health ? <Wifi size={16}/> : <Server size={16}/>}</div>
           <div className="image-generation-worker-main"><b>{tunnel.label}</b><span>{tunnel.url}</span>
-            {tunnel.health && <small>{tunnel.health.gpuName} · {tunnel.health.modelId} · {tunnel.health.profileId.slice(0, 12)}</small>}
+            {tunnel.health && <small>{tunnel.health.gpuName} · {tunnel.health.modelId} · {tunnel.health.profileId.slice(0, 12)}{tunnel.health.driveMounted ? " · Google Drive ready" : ""}</small>}
             {tunnel.error && <small className="image-generation-error-text">{tunnel.error}</small>}
           </div>
           <span className={`image-generation-badge ${tunnel.error ? "image-generation-badge-error" : tunnel.health ? "image-generation-badge-ready" : ""}`}>
-            {tunnel.checking ? "CHECKING" : tunnel.error ? "OFFLINE" : tunnel.health ? "READY" : "NOT CHECKED"}
+            {tunnel.checking ? "CHECKING" : tunnel.error ? "OFFLINE" : tunnel.health ? tunnel.health.driveMounted ? "READY · DRIVE" : "READY" : "NOT CHECKED"}
           </span>
           <button className="image-generation-icon-button" type="button" aria-label={`Remove ${tunnel.label}`} disabled={isRunning} onClick={() => setTunnels((current) => current.filter((item) => item.id !== tunnel.id))}><Trash2 size={14}/></button>
         </article>)}
@@ -416,7 +579,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     </section>
 
     <section className="image-generation-step-card">
-      <div className="image-generation-step-title"><span>02</span><div><h2>Paste the complete JSON batch</h2><p>One global style guide and one shared quality profile keep the batch visually consistent. Use a different seed for every image.</p></div><FileJson size={19}/></div>
+      <div className="image-generation-step-title"><span>02</span><div><h2>Paste the complete story JSON</h2><p>GridSplit splits image, page, or scene entries into separate jobs. Each job gets the same manhwa page style and multiple panels in one image; panel arrays become ordered panels on that page.</p></div><FileJson size={19}/></div>
       <div className="image-generation-json-actions">
         <button type="button" className="image-generation-button image-generation-secondary" onClick={() => setJsonText(IMAGE_BATCH_EXAMPLE)}><FileJson size={14}/> Load example JSON</button>
         <label className="image-generation-button image-generation-secondary image-generation-file-button"><Upload size={14}/> Open JSON file<input type="file" accept=".json,application/json,text/json" onChange={(event) => {
@@ -427,19 +590,19 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
         <button type="button" className="image-generation-button image-generation-secondary" onClick={() => downloadBlob(new Blob([IMAGE_BATCH_EXAMPLE], { type: "application/json" }), "gridsplit-image-batch-example.json")}><Download size={14}/> Example file</button>
       </div>
       <textarea className="image-generation-json-input" value={jsonText} onChange={(event) => setJsonText(event.target.value)}
-        placeholder={'Paste JSON with format "gridsplit-image-batch", version 1, a shared styleGuide, settings, and an images array.'}
+        placeholder={'Paste one complete JSON file: a gridsplit-image-batch, an array of image entries, or an object with images/pages/scenes/prompts. Each entry becomes one image job.'}
         aria-label="Paste complete image generation JSON" spellCheck={false}/>
       <div className="image-generation-json-footer"><span>Supports {MAX_IMAGE_JOBS} prompts per batch · images stay in this browser after download from Colab.</span>
         <div className="image-generation-json-footer-actions">
-          <button type="button" className="image-generation-button image-generation-primary" disabled={!jsonText.trim() || isRunning || !consistentWorkers.length || !profilesMatch} onClick={() => void generateJsonBatch()}><Play size={14}/> Generate batch with {consistentWorkers.length} worker{consistentWorkers.length === 1 ? "" : "s"}</button>
-          <button type="button" className="image-generation-button image-generation-secondary" disabled={!jsonText.trim() || isRunning} onClick={() => void addJsonToQueue()}><Plus size={14}/> Add to queue</button>
+          <button type="button" className="image-generation-button image-generation-primary" disabled={!jsonText.trim() || isRunning || !consistentWorkers.length || !profilesMatch} onClick={() => void generateJsonBatch()}><Play size={14}/> Split JSON &amp; generate with {consistentWorkers.length} worker{consistentWorkers.length === 1 ? "" : "s"}</button>
+          <button type="button" className="image-generation-button image-generation-secondary" disabled={!jsonText.trim() || isRunning} onClick={() => void addJsonToQueue()}><Plus size={14}/> Split JSON &amp; add to queue</button>
         </div>
       </div>
-      <details className="image-generation-json-help"><summary>Required JSON structure</summary><pre>{IMAGE_BATCH_EXAMPLE}</pre></details>
+      <div className="image-generation-json-help"><p>Accepted collections: <code>images</code>, <code>pages</code>, <code>scenes</code>, <code>shots</code>, <code>prompts</code>, <code>storyboard</code>, or a root array. Use a <code>panels</code> array on an entry to describe the panels that belong together in one generated page. The shared manhwa style is applied automatically.</p><details><summary>View a complete example JSON file</summary><pre>{IMAGE_BATCH_EXAMPLE}</pre></details></div>
     </section>
 
     <section className="image-generation-step-card image-generation-queue-card">
-      <div className="image-generation-step-title"><span>03</span><div><h2>Generate and review</h2><p>Each task has a stable fingerprint. Re-importing the same JSON skips saved work; uncertain jobs are only checked on their original worker.</p></div><ShieldCheck size={19}/></div>
+      <div className="image-generation-step-title"><span>03</span><div><h2>Generate and review</h2><p>Each task has a stable fingerprint. New matching workers can take the least-assigned remaining jobs; uncertain jobs are only checked on their original worker.</p></div><ShieldCheck size={19}/></div>
       <div className="image-generation-controls">
         <label className="image-generation-project-select"><span>Optional: add generated images to a project</span><select value={targetProjectId} onChange={(event) => setTargetProjectId(event.target.value)}>
           <option value="">Keep them in the image library</option>
@@ -450,6 +613,21 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
         </button>
         {isRunning && <button type="button" className="image-generation-button image-generation-secondary" onClick={pauseAfterCurrent}><Pause size={14}/> Pause after current</button>}
         <button type="button" className="image-generation-button image-generation-secondary" disabled={!completed.length || isExporting} onClick={() => void downloadZip()}><Download size={14}/>{isExporting ? "Packing…" : `Download all ${completed.length} images (ZIP)`}</button>
+      </div>
+      <div className="image-generation-drive-export">
+        <div className="image-generation-drive-heading"><CloudUpload size={17}/><div><b>Save images to Google Drive</b><span>Upload each completed PNG into a folder under the selected notebook account’s My Drive.</span></div></div>
+        <div className="image-generation-drive-controls">
+          <label><span>My Drive folder</span><input value={driveFolderName} onChange={(event) => setDriveFolderName(event.target.value)} maxLength={80} placeholder="GridSplit Images" aria-label="Google Drive destination folder name"/></label>
+          <label><span>Colab notebook with Drive access</span><select value={driveWorkerId} onChange={(event) => setDriveWorkerId(event.target.value)} disabled={!driveWorkers.length}>
+            {!driveWorkers.length && <option value="">No Drive connected</option>}
+            {driveWorkers.map((tunnel) => <option key={tunnel.id} value={tunnel.id}>{tunnel.label} · {tunnel.health?.gpuName}</option>)}
+          </select></label>
+          <button type="button" className="image-generation-button image-generation-primary" disabled={!completed.length || !driveWorkers.length || !driveFolderName.trim() || isRunning || isDriveExporting} onClick={() => void exportToDrive()}>
+            {isDriveExporting ? <LoaderCircle className="image-generation-spin" size={14}/> : <CloudUpload size={14}/>} {isDriveExporting ? "Saving to Drive…" : `Save ${completed.length} PNG${completed.length === 1 ? "" : "s"} to Drive`}
+          </button>
+        </div>
+        {!driveWorkers.length && <p className="image-generation-drive-help">Download the updated Colab notebook, run its optional “Connect Google Drive” cell before starting the worker, then check the tunnel here. Only that Colab account’s mounted My Drive is used.</p>}
+        {driveProgress && <div className="image-generation-drive-progress" role="status">Uploading {driveProgress.imageIndex} of {driveProgress.totalImages} · {driveProgress.fileName} · chunk {driveProgress.chunkIndex} of {driveProgress.totalChunks}</div>}
       </div>
       {isRunning && <div className="image-generation-run-status"><LoaderCircle className="image-generation-spin" size={15}/> Active workers will each finish their current image before pausing.</div>}
       {!!jobs.length && <div className="image-generation-counts">

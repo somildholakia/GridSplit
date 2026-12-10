@@ -6,6 +6,13 @@ const installCell = [
   "!nvidia-smi\n",
 ];
 
+const driveMountCell = [
+  "# Optional: run this cell if you want to export finished PNGs from GridSplit to Google Drive.\n",
+  "from google.colab import drive\n",
+  "drive.mount('/content/drive')\n",
+  "print('Google Drive is mounted. In GridSplit, choose a folder inside My Drive when exporting.')\n",
+];
+
 function serverCell(): string[] {
   const source = String.raw`import json
 import os
@@ -110,7 +117,7 @@ export function createImageGenerationNotebook(): Blob {
           "\n",
           "Run one notebook on each Colab account or GPU session you want to use. All sessions for one batch must use the same model, revision, optional LoRA and GPU profile. The GridSplit page checks the reported profile before it starts distributing jobs.\n",
           "\n",
-          "The generated PNG files are returned to GridSplit and saved in the browser's local image library. Colab runtimes are temporary; keep the final cell running until the batch finishes."
+          "The generated PNG files are returned to GridSplit and saved in the browser's local image library. Colab runtimes are temporary; keep the final cell running until the batch finishes. Run the optional Google Drive cell before starting the worker if you want GridSplit to export images into a folder in that account's My Drive."
         ],
       },
       {
@@ -119,6 +126,22 @@ export function createImageGenerationNotebook(): Blob {
         metadata: {},
         outputs: [],
         source: installCell,
+      },
+      {
+        cell_type: "markdown",
+        metadata: {},
+        source: [
+          "## Optional: connect Google Drive\n",
+          "\n",
+          "Run the next cell and approve Colab's Google Drive prompt only when you want to save completed images directly into this account's My Drive. You can skip it for image generation without Drive export."
+        ],
+      },
+      {
+        cell_type: "code",
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source: driveMountCell,
       },
       {
         cell_type: "markdown",

@@ -6,6 +6,7 @@ export type ImageWorkerHealth = {
   modelId: string;
   profileId: string;
   gpuName: string;
+  driveMounted?: boolean;
   message?: string;
 };
 
@@ -103,4 +104,69 @@ export async function downloadGeneratedImage(endpoint: string, jobId: string): P
   const signature = new Uint8Array(await image.slice(0, 8).arrayBuffer());
   if (signature.join(",") !== "137,80,78,71,13,10,26,10") throw new Error("The Colab worker returned invalid PNG bytes.");
   return image;
+}
+
+type DriveImageUploadResult = {
+  status: "uploading" | "completed" | "already-exists";
+  fileName: string;
+  nextChunk: number;
+};
+
+const DRIVE_CHUNK_BYTES = 1_000_000;
+
+function base64FromBytes(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    parts.push(String.fromCharCode(...bytes.subarray(offset, Math.min(bytes.length, offset + 0x8000))));
+  }
+  return btoa(parts.join(""));
+}
+
+async function sha256Bytes(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function uploadImageToDrive(
+  endpoint: string,
+  workerId: string,
+  uploadId: string,
+  folderName: string,
+  fileName: string,
+  image: Blob,
+  onProgress?: (sentChunks: number, totalChunks: number) => void,
+): Promise<{ fileName: string; alreadyExists: boolean }> {
+  if (image.type && image.type !== "image/png") throw new Error("Only completed PNG images can be saved to Google Drive.");
+  if (image.size < 8 || image.size > 30 * 1024 * 1024) throw new Error("This PNG is empty or larger than the 30 MB Drive export limit.");
+  const bytes = new Uint8Array(await image.arrayBuffer());
+  const totalChunks = Math.ceil(bytes.byteLength / DRIVE_CHUNK_BYTES);
+  const sha256 = await sha256Bytes(bytes);
+  let chunkIndex = 0;
+
+  while (chunkIndex < totalChunks) {
+    const start = chunkIndex * DRIVE_CHUNK_BYTES;
+    const chunk = bytes.subarray(start, Math.min(bytes.byteLength, start + DRIVE_CHUNK_BYTES));
+    const response = await proxyRequest(endpoint, "/v1/images/drive/uploads", "POST", {
+      workerId,
+      uploadId,
+      folderName,
+      fileName,
+      sha256,
+      totalBytes: bytes.byteLength,
+      totalChunks,
+      chunkIndex,
+      chunkData: base64FromBytes(chunk),
+    }, AbortSignal.timeout(40_000));
+    const result = await jsonResponse<DriveImageUploadResult>(response);
+    if (result.status === "completed" || result.status === "already-exists") {
+      onProgress?.(totalChunks, totalChunks);
+      return { fileName: result.fileName, alreadyExists: result.status === "already-exists" };
+    }
+    if (!Number.isSafeInteger(result.nextChunk) || result.nextChunk <= chunkIndex || result.nextChunk > totalChunks) {
+      throw new Error("The Colab Drive exporter returned an invalid upload position.");
+    }
+    chunkIndex = result.nextChunk;
+    onProgress?.(chunkIndex, totalChunks);
+  }
+  throw new Error("The Colab Drive export stopped before the PNG was saved.");
 }

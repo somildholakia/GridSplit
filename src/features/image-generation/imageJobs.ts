@@ -1,5 +1,8 @@
 export const IMAGE_BATCH_FORMAT = "gridsplit-image-batch" as const;
 export const MAX_IMAGE_JOBS = 500;
+export const MAX_IMAGE_PANELS = 12;
+
+export const DEFAULT_MANHWA_STYLE_GUIDE = "Full-color Korean manhwa page in Japanese manga book layout: every output is one complete image with multiple sequential comic panels, typically 3–5 unless the JSON lists an exact panel count. Use clear gutters, top-to-bottom reading order, varied cinematic framing, and consistent character faces, outfits, colors, and linework across every panel and page. Use polished inked illustration, expressive acting, detailed backgrounds, a controlled palette, and cinematic lighting. Keep content inside the page margins; avoid single-frame illustrations.";
 
 export type ImageGenerationSettings = {
   width: number;
@@ -49,7 +52,7 @@ const DEFAULT_SETTINGS: ImageGenerationSettings = {
   height: 1024,
   steps: 32,
   guidanceScale: 5.5,
-  negativePrompt: "low quality, blurry, distorted anatomy, extra fingers, text, watermark, logo",
+  negativePrompt: "low quality, blurry, distorted anatomy, extra fingers, single-panel illustration, duplicated panels, repeated scene, broken panel gutters, inconsistent character design, random letters, watermark, logo",
   baseSeed: 41000,
 };
 
@@ -83,15 +86,22 @@ export function parseImageBatchJson(text: string): ImageGenerationInput {
   let parsed: unknown;
   try { parsed = JSON.parse(text); }
   catch { throw new Error("The image batch is not valid JSON."); }
-  if (!record(parsed)) throw new Error("The JSON root must be an object.");
-  if (parsed.format !== IMAGE_BATCH_FORMAT || parsed.version !== 1) {
-    throw new Error(`Use format "${IMAGE_BATCH_FORMAT}" with version 1. Download the example JSON for the required structure.`);
+  const root = record(parsed) ? parsed : null;
+  if (root?.format === IMAGE_BATCH_FORMAT && root.version !== 1) {
+    throw new Error(`This ${IMAGE_BATCH_FORMAT} file uses an unsupported version. Download the latest example JSON.`);
   }
-  if (!Array.isArray(parsed.images) || parsed.images.length < 1 || parsed.images.length > MAX_IMAGE_JOBS) {
+  const imageCollectionNames = ["images", "pages", "scenes", "shots", "prompts", "storyboard", "frames"];
+  const collectionName = root ? imageCollectionNames.find((key) => Array.isArray(root[key])) : undefined;
+  const rawImages: unknown[] = Array.isArray(parsed) ? parsed
+    : collectionName && root ? root[collectionName] as unknown[]
+      : root && ("panels" in root || ["prompt", "imagePrompt", "image_prompt", "description", "scene", "visualPrompt"].some((key) => key in root))
+        ? [root] : [];
+  if (rawImages.length < 1 || rawImages.length > MAX_IMAGE_JOBS) {
     throw new Error(`Add between 1 and ${MAX_IMAGE_JOBS} image prompts to the images array.`);
   }
 
-  const rawSettings = record(parsed.settings) ? parsed.settings : {};
+  const rawSettings = root && record(root.settings) ? root.settings
+    : root && record(root.qualitySettings) ? root.qualitySettings : {};
   const width = wholeNumber(rawSettings.width, DEFAULT_SETTINGS.width, 512, 1536, "settings.width");
   const height = wholeNumber(rawSettings.height, DEFAULT_SETTINGS.height, 512, 1536, "settings.height");
   if (width % 64 !== 0 || height % 64 !== 0 || width * height > 1_572_864) {
@@ -105,16 +115,46 @@ export function parseImageBatchJson(text: string): ImageGenerationInput {
     negativePrompt: optionalText(rawSettings.negativePrompt, DEFAULT_SETTINGS.negativePrompt, 3000, "settings.negativePrompt"),
     baseSeed: wholeNumber(rawSettings.seed, DEFAULT_SETTINGS.baseSeed, 0, 2_147_483_647 - MAX_IMAGE_JOBS, "settings.seed"),
   };
-  const styleGuide = optionalText(parsed.styleGuide, "", 3000, "styleGuide");
+  const suppliedStyleGuide = optionalText(root?.styleGuide ?? root?.style, "", 2500, "styleGuide");
+  const styleGuide = [DEFAULT_MANHWA_STYLE_GUIDE, suppliedStyleGuide].filter(Boolean).join("\n\n");
   const seenIds = new Set<string>();
-  const images = parsed.images.map((value, index) => {
-    if (!record(value)) throw new Error(`images[${index}] must be an object.`);
-    const prompt = optionalText(value.prompt, "", 10000, `images[${index}].prompt`);
+  const images = rawImages.map((value, index) => {
+    const entry = typeof value === "string" ? { prompt: value } : record(value) ? value : null;
+    if (!entry) throw new Error(`Image ${index + 1} must be a text prompt or an object.`);
+    const promptFields = ["prompt", "imagePrompt", "image_prompt", "visualPrompt", "visual_prompt", "visualDescription", "description", "sceneDescription", "scene", "text"];
+    const directPromptValue = promptFields.map((field) => entry[field]).find((candidate) => typeof candidate === "string" && candidate.trim());
+    const directPrompt = optionalText(directPromptValue, "", 10000, `images[${index}].prompt`);
+    const panelValue = Array.isArray(entry.panels) ? entry.panels : Array.isArray(entry.panelPrompts) ? entry.panelPrompts : undefined;
+    let panelPrompts: string[] = [];
+    if (panelValue) {
+      if (panelValue.length < 1 || panelValue.length > MAX_IMAGE_PANELS) {
+        throw new Error(`Image ${index + 1} must have between 1 and ${MAX_IMAGE_PANELS} panel descriptions.`);
+      }
+      panelPrompts = panelValue.map((panel, panelIndex) => {
+        if (typeof panel === "string") return optionalText(panel, "", 3000, `images[${index}].panels[${panelIndex}]`);
+        if (!record(panel)) throw new Error(`Image ${index + 1}, panel ${panelIndex + 1} must be text or an object.`);
+        const panelFields = ["prompt", "description", "scene", "action", "visual", "text", "beat"];
+        const panelPrompt = panelFields.map((field) => panel[field]).find((candidate) => typeof candidate === "string" && candidate.trim());
+        const parsedPanelPrompt = optionalText(panelPrompt, "", 3000, `images[${index}].panels[${panelIndex}]`);
+        if (!parsedPanelPrompt) throw new Error(`Image ${index + 1}, panel ${panelIndex + 1} needs a prompt or description.`);
+        return parsedPanelPrompt;
+      });
+    }
+    if (panelPrompts.some((panelPrompt) => !panelPrompt)) {
+      throw new Error(`Image ${index + 1} has an empty panel description.`);
+    }
+    const prompt = panelPrompts.length
+      ? [directPrompt, `Create exactly ${panelPrompts.length} distinct panels inside this single comic page, in this order:`,
+        ...panelPrompts.map((panelPrompt, panelIndex) => `Panel ${panelIndex + 1}: ${panelPrompt}`)].filter(Boolean).join("\n")
+      : directPrompt;
     if (!prompt) throw new Error(`images[${index}].prompt is required.`);
-    const id = optionalText(value.id, `image-${String(index + 1).padStart(3, "0")}`, 120, `images[${index}].id`);
+    if (prompt.length > 10000) throw new Error(`Image ${index + 1} prompt and panel details must total no more than 10,000 characters.`);
+    const idValue = entry.id ?? entry.name ?? entry.title;
+    const id = optionalText(typeof idValue === "number" ? String(idValue) : idValue,
+      `image-${String(index + 1).padStart(3, "0")}`, 120, `images[${index}].id`);
     if (!id || seenIds.has(id)) throw new Error(`images[${index}].id is empty or duplicated.`);
     seenIds.add(id);
-    const seed = wholeNumber(value.seed, settings.baseSeed + index, 0, 2_147_483_647, `images[${index}].seed`);
+    const seed = wholeNumber(entry.seed, settings.baseSeed + index, 0, 2_147_483_647, `images[${index}].seed`);
     return { id, prompt, seed };
   });
   return { format: IMAGE_BATCH_FORMAT, version: 1, styleGuide, settings, images };
@@ -162,7 +202,7 @@ export async function createImageJobs(input: ImageGenerationInput, now = new Dat
 export const IMAGE_BATCH_EXAMPLE = JSON.stringify({
   format: IMAGE_BATCH_FORMAT,
   version: 1,
-  styleGuide: "Cinematic illustrated story frames, consistent character design, rich color grading, clean linework, dramatic lighting, detailed environments.",
+  styleGuide: "Keep the same young courier with short black hair, a red scarf, and a dark coat throughout the story. Maintain one consistent color palette and character design on every page.",
   settings: {
     width: 1024,
     height: 1024,
@@ -172,8 +212,17 @@ export const IMAGE_BATCH_EXAMPLE = JSON.stringify({
     seed: 41000,
   },
   images: [
-    { id: "scene-001", prompt: "A young courier waits in a rain-soaked neon alley at midnight, wide establishing shot." },
-    { id: "scene-002", prompt: "The same courier notices a glowing letter beneath a streetlamp, medium shot." },
-    { id: "scene-003", prompt: "Close-up of the courier's hand opening the letter as blue light reflects in their eyes." },
+    { id: "page-001", prompt: "The courier discovers a glowing letter in a rain-soaked alley at midnight.", panels: [
+      "Wide view of the narrow neon alley as the courier walks alone through heavy rain.",
+      "The courier notices a sealed letter glowing beneath a streetlamp.",
+      "Close view of the courier's hand reaching toward the letter as blue light reflects in their eyes.",
+      "The letter opens by itself, revealing a strange symbol while the courier recoils in alarm.",
+    ] },
+    { id: "page-002", prompt: "The courier follows the mysterious symbol toward a hidden doorway.", panels: [
+      "The courier studies the glowing symbol on the letter, tense and confused.",
+      "The symbol projects a thin beam of blue light toward a brick wall.",
+      "A hidden doorway begins to appear in the wall as rainwater ripples across the alley.",
+      "The courier steps toward the dark entrance, making a cautious decision to enter.",
+    ] },
   ],
 }, null, 2);
