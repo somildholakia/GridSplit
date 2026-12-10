@@ -6,6 +6,9 @@ The project is evolving from the original GridSplit contact-sheet extractor into
 
 ## [Unreleased]
 
+### Added — 2026-12-10
+- Raised the GridSplit image-generation JSON batch limit from 500 to 5,000 entries. The parser, UI and Colab worker capacity now support the larger batch.
+
 ### Fixed — 2026-11-12 (PR #24)
 - Fixed script parsing when explicit markers appear on consecutive lines without blank separators. Narration, dialogue, music, SFX and bracketed stage directions now become distinct blocks while continuation lines remain attached to their preceding block.
 - Extracted descriptions from bracketed cues such as `[BACKGROUND MUSIC: gentle piano]` and `[SFX: footsteps]` into their own music/SFX block text and cue fields.
