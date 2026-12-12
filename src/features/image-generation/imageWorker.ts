@@ -6,6 +6,7 @@ export type ImageWorkerHealth = {
   modelId: string;
   profileId: string;
   gpuName: string;
+  profile?: { look?: string; layout?: string };
   driveMounted?: boolean;
   message?: string;
 };

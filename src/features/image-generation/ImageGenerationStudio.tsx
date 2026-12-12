@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import JSZip from "jszip";
 import { AlertCircle, Check, CircleAlert, CircleCheck, CloudUpload, Download, FileJson, Images, LoaderCircle, Pause, Play, Plus, RefreshCw, Server, ShieldCheck, Trash2, Upload, Wifi, X } from "lucide-react";
 import type { StudioProject } from "../../lib/projectStore";
-import { createImageJobs, IMAGE_BATCH_EXAMPLE, MAX_IMAGE_JOBS, parseImageBatchJson, type ImageGenerationJob } from "./imageJobs";
-import { addImageJobs, deleteImageJob, listImageJobs, updateImageJob } from "./imageGenerationStore";
+import { DOT_PRESET, createImageJobs, IMAGE_BATCH_EXAMPLE, MAX_IMAGE_JOBS, parseImageBatchJson, type ImageGenerationJob } from "./imageJobs";
+import { deleteCompletedImages, addImageJobs, deleteImageJob, listImageJobs, updateImageJob } from "./imageGenerationStore";
 import { checkImageWorker, downloadGeneratedImage, readImageJob, submitImageJob, uploadImageToDrive, type ImageWorkerHealth } from "./imageWorker";
 import { downloadImageGenerationNotebook } from "./colabNotebook";
 import "./image-generation.css";
@@ -66,6 +66,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
   const [driveFolderName, setDriveFolderName] = useState(readSavedDriveFolder);
   const [driveWorkerId, setDriveWorkerId] = useState("");
   const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -171,16 +172,17 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     queueWakeRef.current();
   };
 
-  const enqueueJsonBatch = async (source: string) => {
+  const enqueueJsonBatch = async (source: string, dotOnly = false) => {
     setNotice("");
     try {
       const parsed = parseImageBatchJson(source);
+      if (dotOnly && parsed.preset !== DOT_PRESET) throw new Error("Expected preset mahnwa main image. For other files use Open JSON file.");
       const generated = await createImageJobs(parsed);
       const inserted = await addImageJobs(generated);
       const currentJobs = await listImageJobs();
       setJobs(currentJobs);
       appendNewQueuedJobs(currentJobs);
-      return { inserted, total: generated.length, jobs: currentJobs };
+      return { inserted, total: generated.length, jobs: currentJobs, ids: new Set(generated.map(job => job.id)) };
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not add the image JSON to the queue.");
       return null;
@@ -209,6 +211,38 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     }
     setNotice(`Starting ${pendingCount} queued image${pendingCount === 1 ? "" : "s"} across ${consistentWorkers.length} Colab worker${consistentWorkers.length === 1 ? "" : "s"}…`);
     await startBatch(true);
+  };
+
+  const importDot = async (file: File) => {
+    if (runningRef.current || busy) return;
+    setBusy(true);
+    try {
+      const source = (await file.text()).replace(/^\uFEFF/, "");
+      setJsonText(source);
+      const result = await enqueueJsonBatch(source, true);
+      if (!result) return;
+      const count = result.jobs.filter(job => result.ids.has(job.id) && job.status === "queued").length;
+      if (!count) { setNotice("All pages are already in the library. No duplicate jobs started."); return; }
+      if (!consistentWorkers.length) {
+        setNotice(`${count} pages queued. Connect matching mahnwa main workers in Page mode, check all, then import again to run only this file.`);
+        return;
+      }
+      await startBatch(true, result.ids);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not read the dot file.");
+    } finally { setBusy(false); }
+  };
+
+  const clearImages = async () => {
+    if (busy || runningRef.current || !completed.length) return;
+    if (!window.confirm(`Permanently delete all ${completed.length} completed images from this browser’s generation library? Queued jobs, projects, and exported files stay intact. This cannot be undone.`)) return;
+    setBusy(true);
+    try {
+      const count = await deleteCompletedImages(new Set(completed.map(job => job.id)));
+      setJobs(await listImageJobs());
+      setNotice(`Deleted ${count} completed images from this browser.`);
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Could not clear images."); }
+    finally { setBusy(false); }
   };
 
   const addTunnelLines = async () => {
@@ -336,7 +370,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     }
   };
 
-  const startBatch = async (allowFreshQueue = false) => {
+  const startBatch = async (allowFreshQueue = false, ids?: Set<string>) => {
     if (runningRef.current || !consistentWorkers.length || (!allowFreshQueue && !queued.length)) return;
     eligibleWorkersRef.current = consistentWorkers;
     runProfileIdRef.current = consistentWorkers[0]?.health?.profileId ?? null;
@@ -344,22 +378,26 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
       try {
         await navigator.locks.request("gridsplit-image-generation-runner", { ifAvailable: true }, async (lock) => {
           if (!lock) { setNotice("Another GridSplit tab is already running the image queue."); return; }
-          await runQueue();
+          await runQueue(ids);
         });
         return;
       } catch { /* Continue with the in-tab guard on browsers without a usable lock manager. */ }
     }
-    await runQueue();
+    await runQueue(ids);
   };
 
-  const runQueue = async () => {
+  const runQueue = async (ids?: Set<string>) => {
     if (runningRef.current) return;
     runningRef.current = true;
     stopAfterCurrentRef.current = false;
     setIsRunning(true);
     const workerErrors: string[] = [];
     try {
-      pendingQueueRef.current = (await listImageJobs()).filter((job) => job.status === "queued");
+      pendingQueueRef.current = (await listImageJobs()).filter((job) => job.status === "queued" && (!ids || ids.has(job.id)));
+      if (pendingQueueRef.current.some(job => job.preset === DOT_PRESET) &&
+          !eligibleWorkersRef.current.every(({ health }) => health?.profile?.look === "mahnwa main" && health.profile.layout === "Page")) {
+        throw new Error("Pages remain queued. Use GridSplit_Mahnwa_Main_T4 with mahnwa main and Page selected, then Check all.");
+      }
       scheduledJobIdsRef.current = new Set(pendingQueueRef.current.map((job) => job.id));
       const assignmentCounts = new Map<string, number>();
       const activeWorkerIds = new Set<string>();
@@ -409,7 +447,12 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
 
       while (true) {
         dispatch();
-        if (activeTasks.size === 0 && (stopAfterCurrentRef.current || pendingQueueRef.current.length === 0)) break;
+        if (activeTasks.size === 0) {
+          if (!stopAfterCurrentRef.current && pendingQueueRef.current.length) {
+            workerErrors.push("No available workers. Remaining pages are still queued.");
+          }
+          break;
+        }
         await new Promise<void>((resolve) => { queueWakeRef.current = resolve; });
       }
       setJobs(await listImageJobs());
@@ -564,7 +607,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
         {tunnels.map((tunnel) => <article key={tunnel.id} className="image-generation-worker">
           <div className="image-generation-worker-icon">{tunnel.checking ? <LoaderCircle className="image-generation-spin" size={16}/> : tunnel.error ? <CircleAlert size={16}/> : tunnel.health ? <Wifi size={16}/> : <Server size={16}/>}</div>
           <div className="image-generation-worker-main"><b>{tunnel.label}</b><span>{tunnel.url}</span>
-            {tunnel.health && <small>{tunnel.health.gpuName} · {tunnel.health.modelId} · {tunnel.health.profileId.slice(0, 12)}{tunnel.health.driveMounted ? " · Google Drive ready" : ""}</small>}
+            {tunnel.health && <small>{tunnel.health.gpuName} · {tunnel.health.modelId} · {tunnel.health.profileId.slice(0, 12)}{tunnel.health.profile?.look && ` · ${tunnel.health.profile.look} · ${tunnel.health.profile.layout}`}{tunnel.health.driveMounted ? " · Google Drive ready" : ""}</small>}
             {tunnel.error && <small className="image-generation-error-text">{tunnel.error}</small>}
           </div>
           <span className={`image-generation-badge ${tunnel.error ? "image-generation-badge-error" : tunnel.health ? "image-generation-badge-ready" : ""}`}>
@@ -583,8 +626,16 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     </section>
 
     <section className="image-generation-step-card">
-      <div className="image-generation-step-title"><span>02</span><div><h2>Paste the complete story JSON</h2><p>GridSplit splits image, page, or scene entries into separate jobs. Each job gets the same manhwa page style and multiple panels in one image; panel arrays become ordered panels on that page.</p></div><FileJson size={19}/></div>
+      <div className="image-generation-step-title"><span>02</span><div><h2>Import a story or paste JSON</h2><p>GridSplit splits image, page, or scene entries into separate jobs. Each job gets the same manhwa page style and multiple panels in one image; panel arrays become ordered panels on that page.</p></div><FileJson size={19}/></div>
+      <p>For dot, select mahnwa main and Page in Colab. Import starts only the selected story on matching workers.</p>
       <div className="image-generation-json-actions">
+        <label className="image-generation-button image-generation-primary image-generation-file-button"><Upload size={14}/> Import dot &amp; generate<input type="file" disabled={busy || isRunning || isChecking} accept=".json,application/json" onChange={event => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file) void importDot(file);
+        }}/></label>
+        <a className="image-generation-button image-generation-secondary" href="/mahnwa-main-image.md" download>Instructions for dot</a>
+        <a className="image-generation-button image-generation-secondary" href="/mahnwa-main-image.json" download>Sample story</a>
         <button type="button" className="image-generation-button image-generation-secondary" onClick={() => setJsonText(IMAGE_BATCH_EXAMPLE)}><FileJson size={14}/> Load example JSON</button>
         <label className="image-generation-button image-generation-secondary image-generation-file-button"><Upload size={14}/> Open JSON file<input type="file" accept=".json,application/json,text/json" onChange={(event) => {
           const file = event.currentTarget.files?.[0];
@@ -598,8 +649,8 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
         aria-label="Paste complete image generation JSON" spellCheck={false}/>
       <div className="image-generation-json-footer"><span>Supports {MAX_IMAGE_JOBS} prompts per batch · images stay in this browser after download from Colab.</span>
         <div className="image-generation-json-footer-actions">
-          <button type="button" className="image-generation-button image-generation-primary" disabled={!jsonText.trim() || isRunning || !consistentWorkers.length || !profilesMatch} onClick={() => void generateJsonBatch()}><Play size={14}/> Split JSON &amp; generate with {consistentWorkers.length} worker{consistentWorkers.length === 1 ? "" : "s"}</button>
-          <button type="button" className="image-generation-button image-generation-secondary" disabled={!jsonText.trim() || isRunning} onClick={() => void addJsonToQueue()}><Plus size={14}/> Split JSON &amp; add to queue</button>
+          <button type="button" className="image-generation-button image-generation-primary" disabled={busy || !jsonText.trim() || isRunning || !consistentWorkers.length || !profilesMatch} onClick={() => void generateJsonBatch()}><Play size={14}/> Split JSON &amp; generate with {consistentWorkers.length} worker{consistentWorkers.length === 1 ? "" : "s"}</button>
+          <button type="button" className="image-generation-button image-generation-secondary" disabled={busy || !jsonText.trim() || isRunning} onClick={() => void addJsonToQueue()}><Plus size={14}/> Split JSON &amp; add to queue</button>
         </div>
       </div>
       <div className="image-generation-json-help"><p>Accepted collections: <code>images</code>, <code>pages</code>, <code>scenes</code>, <code>shots</code>, <code>prompts</code>, <code>storyboard</code>, or a root array. Use a <code>panels</code> array on an entry to describe the panels that belong together in one generated page. The shared manhwa style is applied automatically.</p><details><summary>View a complete example JSON file</summary><pre>{IMAGE_BATCH_EXAMPLE}</pre></details></div>
@@ -612,10 +663,11 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
           <option value="">Keep them in the image library</option>
           {activeProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
         </select></label>
-        <button type="button" className="image-generation-button image-generation-primary image-generation-start" disabled={!consistentWorkers.length || !queued.length || isRunning || !profilesMatch} onClick={() => void startBatch()}>
+        <button type="button" className="image-generation-button image-generation-primary image-generation-start" disabled={busy || !consistentWorkers.length || !queued.length || isRunning || !profilesMatch} onClick={() => void startBatch()}>
           {isRunning ? <LoaderCircle className="image-generation-spin" size={15}/> : <Play size={15}/>} {isRunning ? "Generating…" : `Start all ${queued.length} queued`}
         </button>
         {isRunning && <button type="button" className="image-generation-button image-generation-secondary" onClick={pauseAfterCurrent}><Pause size={14}/> Pause after current</button>}
+        <button type="button" className="image-generation-button image-generation-secondary" disabled={!completed.length || busy || isRunning || isExporting || isDriveExporting || !!isAdding} onClick={() => void clearImages()}><Trash2 size={14}/> Delete all images</button>
         <button type="button" className="image-generation-button image-generation-secondary" disabled={!completed.length || isExporting} onClick={() => void downloadZip()}><Download size={14}/>{isExporting ? "Packing…" : `Download all ${completed.length} images (ZIP)`}</button>
       </div>
       <div className="image-generation-drive-export">

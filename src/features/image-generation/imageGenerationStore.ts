@@ -24,7 +24,7 @@ export async function listImageJobs(): Promise<ImageGenerationJob[]> {
     const request = transaction.objectStore(STORE).getAll();
     let jobs: ImageGenerationJob[] = [];
     request.onsuccess = () => { jobs = request.result as ImageGenerationJob[]; };
-    transaction.oncomplete = () => resolve(jobs.sort((left, right) => left.createdAt.localeCompare(right.createdAt)));
+    transaction.oncomplete = () => resolve(jobs.sort((left, right) => left.createdAt.localeCompare(right.createdAt) || (left.batchIndex ?? 0) - (right.batchIndex ?? 0)));
     transaction.onerror = () => reject(transaction.error ?? new Error("Could not read the image generation library."));
   }).finally(() => db.close());
 }
@@ -74,5 +74,26 @@ export async function deleteImageJob(id: string): Promise<void> {
     transaction.objectStore(STORE).delete(id);
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error ?? new Error("Could not delete this image job."));
+  }).finally(() => db.close());
+}
+
+// Delete only the completed images the user confirmed. Other tabs may add jobs meanwhile.
+export async function deleteCompletedImages(ids: Set<string>): Promise<number> {
+  const db = await openDatabase();
+  return new Promise<number>((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    const request = tx.objectStore(STORE).openCursor();
+    let removed = 0;
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) return;
+      if (ids.has(String(cursor.primaryKey)) && cursor.value.status === "completed" && cursor.value.image) {
+        cursor.delete();
+        removed++;
+      }
+      cursor.continue();
+    };
+    tx.oncomplete = () => resolve(removed);
+    tx.onabort = () => reject(tx.error ?? new Error("No images were deleted."));
   }).finally(() => db.close());
 }

@@ -1,0 +1,12 @@
+{
+  "format": "gridsplit-image-batch",
+  "version": 1,
+  "preset": "mahnwa main image",
+  "settings": {"width":832,"height":1216,"steps":30,"guidanceScale":5.5,"seed":72100},
+  "styleGuide": "misty green forest, cold dawn",
+  "images": [
+    {"id":"page-0001","prompt":"Black-haired man in charcoal jacket","panels":["Wide, alone among tall cedars","Close on a blue pulse beneath moss"]},
+    {"id":"page-0002","prompt":"Black-haired man in charcoal jacket","panels":["Fingers brush moss from glass","Startled eyes reflect cyan light"]},
+    {"id":"page-0003","prompt":"Black-haired man in charcoal jacket","panels":["Low angle, luminous roots spread toward boots","Over shoulder, a doorway opens in the tree"]}
+  ]
+}

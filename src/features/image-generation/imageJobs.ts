@@ -1,3 +1,4 @@
+export const DOT_PRESET = "mahnwa main image" as const;
 export const IMAGE_BATCH_FORMAT = "gridsplit-image-batch" as const;
 export const MAX_IMAGE_JOBS = 5_000;
 export const MAX_IMAGE_PANELS = 12;
@@ -16,6 +17,7 @@ export type ImageGenerationSettings = {
 export type ImageGenerationInput = {
   format: typeof IMAGE_BATCH_FORMAT;
   version: 1;
+  preset?: typeof DOT_PRESET;
   styleGuide: string;
   settings: ImageGenerationSettings;
   images: Array<{ id: string; prompt: string; seed: number }>;
@@ -27,6 +29,7 @@ export type ImageGenerationJob = {
   id: string;
   inputId: string;
   prompt: string;
+  preset?: typeof DOT_PRESET;
   styleGuide: string;
   negativePrompt: string;
   width: number;
@@ -35,6 +38,7 @@ export type ImageGenerationJob = {
   guidanceScale: number;
   seed: number;
   status: ImageJobStatus;
+  batchIndex?: number;
   createdAt: string;
   updatedAt: string;
   workerId?: string;
@@ -91,6 +95,10 @@ export function parseImageBatchJson(text: string): ImageGenerationInput {
     throw new Error(`This ${IMAGE_BATCH_FORMAT} file uses an unsupported version. Download the latest example JSON.`);
   }
   const imageCollectionNames = ["images", "pages", "scenes", "shots", "prompts", "storyboard", "frames"];
+  const dot = root?.preset === DOT_PRESET;
+  if (dot && (root?.format !== IMAGE_BATCH_FORMAT || !Array.isArray(root.images))) {
+    throw new Error("Use the dot template with format gridsplit-image-batch, version 1 and an images array.");
+  }
   const collectionName = root ? imageCollectionNames.find((key) => Array.isArray(root[key])) : undefined;
   const rawImages: unknown[] = Array.isArray(parsed) ? parsed
     : collectionName && root ? root[collectionName] as unknown[]
@@ -102,21 +110,22 @@ export function parseImageBatchJson(text: string): ImageGenerationInput {
 
   const rawSettings = root && record(root.settings) ? root.settings
     : root && record(root.qualitySettings) ? root.qualitySettings : {};
-  const width = wholeNumber(rawSettings.width, DEFAULT_SETTINGS.width, 512, 1536, "settings.width");
-  const height = wholeNumber(rawSettings.height, DEFAULT_SETTINGS.height, 512, 1536, "settings.height");
+  const width = wholeNumber(rawSettings.width, dot ? 832 : DEFAULT_SETTINGS.width, 512, 1536, "settings.width");
+  const height = wholeNumber(rawSettings.height, dot ? 1216 : DEFAULT_SETTINGS.height, 512, 1536, "settings.height");
   if (width % 64 !== 0 || height % 64 !== 0 || width * height > 1_572_864) {
     throw new Error("Width and height must be multiples of 64, between 512 and 1536, with no more than 1,572,864 total pixels.");
   }
   const settings: ImageGenerationSettings = {
     width,
     height,
-    steps: wholeNumber(rawSettings.steps, DEFAULT_SETTINGS.steps, 12, 60, "settings.steps"),
+    steps: wholeNumber(rawSettings.steps, dot ? 30 : DEFAULT_SETTINGS.steps, 12, 60, "settings.steps"),
     guidanceScale: boundedNumber(rawSettings.guidanceScale, DEFAULT_SETTINGS.guidanceScale, 1, 15, "settings.guidanceScale"),
     negativePrompt: optionalText(rawSettings.negativePrompt, DEFAULT_SETTINGS.negativePrompt, 3000, "settings.negativePrompt"),
     baseSeed: wholeNumber(rawSettings.seed, DEFAULT_SETTINGS.baseSeed, 0, 2_147_483_647 - MAX_IMAGE_JOBS, "settings.seed"),
   };
   const suppliedStyleGuide = optionalText(root?.styleGuide ?? root?.style, "", 2500, "styleGuide");
-  const styleGuide = [DEFAULT_MANHWA_STYLE_GUIDE, suppliedStyleGuide].filter(Boolean).join("\n\n");
+  if (dot && width >= height) throw new Error("Use a vertical page for mahnwa main image, such as 832 × 1216.");
+  const styleGuide = [dot ? "Vertical inked page" : DEFAULT_MANHWA_STYLE_GUIDE, suppliedStyleGuide].filter(Boolean).join("\n\n");
   const seenIds = new Set<string>();
   const images = rawImages.map((value, index) => {
     const entry = typeof value === "string" ? { prompt: value } : record(value) ? value : null;
@@ -143,11 +152,15 @@ export function parseImageBatchJson(text: string): ImageGenerationInput {
     if (panelPrompts.some((panelPrompt) => !panelPrompt)) {
       throw new Error(`Image ${index + 1} has an empty panel description.`);
     }
-    const prompt = panelPrompts.length
+    if (dot && panelPrompts.length > 3) throw new Error(`Image ${index+1} needs at most three panels. Split longer sequences into pages.`);
+    const prompt = dot
+      ? [directPrompt, ...panelPrompts.map((panel, i) => `${i+1}. ${panel}`)].filter(Boolean).join(", ")
+      : panelPrompts.length
       ? [directPrompt, `Create exactly ${panelPrompts.length} distinct panels inside this single comic page, in this order:`,
         ...panelPrompts.map((panelPrompt, panelIndex) => `Panel ${panelIndex + 1}: ${panelPrompt}`)].filter(Boolean).join("\n")
       : directPrompt;
     if (!prompt) throw new Error(`images[${index}].prompt is required.`);
+    if (dot && prompt.split(/\s+/).length > 38) throw new Error(`Image ${index+1} exceeds 38 words. Shorten the scene and panels to keep them visible to Colab.`);
     if (prompt.length > 10000) throw new Error(`Image ${index + 1} prompt and panel details must total no more than 10,000 characters.`);
     const idValue = entry.id ?? entry.name ?? entry.title;
     const id = optionalText(typeof idValue === "number" ? String(idValue) : idValue,
@@ -157,7 +170,7 @@ export function parseImageBatchJson(text: string): ImageGenerationInput {
     const seed = wholeNumber(entry.seed, settings.baseSeed + index, 0, 2_147_483_647, `images[${index}].seed`);
     return { id, prompt, seed };
   });
-  return { format: IMAGE_BATCH_FORMAT, version: 1, styleGuide, settings, images };
+  return { ...(dot ? {preset: DOT_PRESET} : {}), format: IMAGE_BATCH_FORMAT, version: 1, styleGuide, settings, images };
 }
 
 async function sha256(value: string): Promise<string> {
@@ -167,8 +180,9 @@ async function sha256(value: string): Promise<string> {
 
 export async function createImageJobs(input: ImageGenerationInput, now = new Date().toISOString()): Promise<ImageGenerationJob[]> {
   const settings = input.settings;
-  return Promise.all(input.images.map(async (image) => {
+  return Promise.all(input.images.map(async (image, batchIndex) => {
     const fingerprintData = {
+      preset: input.preset,
       format: input.format,
       version: input.version,
       styleGuide: input.styleGuide,
@@ -184,6 +198,8 @@ export async function createImageJobs(input: ImageGenerationInput, now = new Dat
     return {
       id,
       inputId: image.id,
+      preset: input.preset,
+      batchIndex,
       prompt: image.prompt,
       styleGuide: input.styleGuide,
       negativePrompt: settings.negativePrompt,
