@@ -627,7 +627,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
 
     <section className="image-generation-step-card">
       <div className="image-generation-step-title"><span>02</span><div><h2>Import a story or paste JSON</h2><p>GridSplit splits image, page, or scene entries into separate jobs. Each job gets the same manhwa page style and multiple panels in one image; panel arrays become ordered panels on that page.</p></div><FileJson size={19}/></div>
-      <p>For dot, select mahnwa main and Page in Colab. Import starts only the selected story on matching workers.</p>
+      <p>For dot, select mahnwa main and Page in Colab. New stories default to 576 × 896. Add blurred sides during editing. Import starts only the selected story on matching workers.</p>
       <div className="image-generation-json-actions">
         <label className="image-generation-button image-generation-primary image-generation-file-button"><Upload size={14}/> Import dot &amp; generate<input type="file" disabled={busy || isRunning || isChecking} accept=".json,application/json" onChange={event => {
           const file = event.currentTarget.files?.[0];
