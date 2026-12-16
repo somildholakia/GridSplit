@@ -2,6 +2,22 @@ export const DOT_PRESET = "mahnwa main image" as const;
 export const IMAGE_BATCH_FORMAT = "gridsplit-image-batch" as const;
 export const MAX_IMAGE_JOBS = 5_000;
 export const MAX_IMAGE_PANELS = 12;
+export type MahnwaLayout = "Single" | "Page";
+export const SINGLE_MANHWA_STYLE_GUIDE = "Single full-bleed Korean manhwa illustration.";
+export const SINGLE_MANHWA_NEGATIVE_PROMPT = "blurry, distorted anatomy, extra fingers, collage, panel borders, captions, speech bubbles, watermark, logo";
+
+export function requiredMahnwaLayout(job: Pick<ImageGenerationJob, "preset" | "layout">): MahnwaLayout | undefined {
+  // Old persisted preset jobs were only eligible for Page workers.
+  return job.preset === DOT_PRESET ? job.layout ?? "Page" : undefined;
+}
+
+export function matchesImageWorker(
+  job: Pick<ImageGenerationJob, "preset" | "layout">,
+  profile?: { look?: string; layout?: string },
+): boolean {
+  const layout = requiredMahnwaLayout(job);
+  return layout === undefined || (profile?.look === "mahnwa main" && profile.layout === layout);
+}
 
 export const DEFAULT_MANHWA_STYLE_GUIDE = "Full-color Korean manhwa page in Japanese manga book layout: every output is one complete image with multiple sequential comic panels, typically 3–5 unless the JSON lists an exact panel count. Use clear gutters, top-to-bottom reading order, varied cinematic framing, and consistent character faces, outfits, colors, and linework across every panel and page. Use polished inked illustration, expressive acting, detailed backgrounds, a controlled palette, and cinematic lighting. Keep content inside the page margins; avoid single-frame illustrations.";
 
@@ -18,6 +34,7 @@ export type ImageGenerationInput = {
   format: typeof IMAGE_BATCH_FORMAT;
   version: 1;
   preset?: typeof DOT_PRESET;
+  layout?: MahnwaLayout;
   styleGuide: string;
   settings: ImageGenerationSettings;
   images: Array<{ id: string; prompt: string; seed: number }>;
@@ -30,6 +47,7 @@ export type ImageGenerationJob = {
   inputId: string;
   prompt: string;
   preset?: typeof DOT_PRESET;
+  layout?: MahnwaLayout;
   styleGuide: string;
   negativePrompt: string;
   width: number;
@@ -46,6 +64,9 @@ export type ImageGenerationJob = {
   workerLabel?: string;
   progress?: number;
   error?: string;
+  actualRenderWidth?: number;
+  actualRenderHeight?: number;
+  qualityFallback?: boolean;
   imageBytes?: number;
   imageMimeType?: string;
   image?: Blob;
@@ -108,6 +129,18 @@ export function parseImageBatchJson(text: string): ImageGenerationInput {
     throw new Error(`Add between 1 and ${MAX_IMAGE_JOBS} image prompts to the images array.`);
   }
 
+  const requestedLayout = root?.layout;
+  if (requestedLayout !== undefined && (!dot || (requestedLayout !== "Single" && requestedLayout !== "Page"))) {
+    throw new Error('Use layout "Single" or "Page" with the mahnwa main image preset.');
+  }
+  // Existing files with an explicit panel array retain the comic-page path.
+  const hasPanels = rawImages.some(entry => record(entry)
+    && (Array.isArray(entry.panels) || Array.isArray(entry.panelPrompts)));
+  const layout = dot ? (requestedLayout ?? (hasPanels ? "Page" : "Single")) : undefined;
+  if (layout === "Single" && hasPanels) {
+    throw new Error("Single layout requires one prompt per image. Remove panel arrays or use Page layout.");
+  }
+
   const rawSettings = root && record(root.settings) ? root.settings
     : root && record(root.qualitySettings) ? root.qualitySettings : {};
   const width = wholeNumber(rawSettings.width, dot ? 576 : DEFAULT_SETTINGS.width, 512, 1536, "settings.width");
@@ -120,12 +153,12 @@ export function parseImageBatchJson(text: string): ImageGenerationInput {
     height,
     steps: wholeNumber(rawSettings.steps, dot ? 30 : DEFAULT_SETTINGS.steps, 12, 60, "settings.steps"),
     guidanceScale: boundedNumber(rawSettings.guidanceScale, DEFAULT_SETTINGS.guidanceScale, 1, 15, "settings.guidanceScale"),
-    negativePrompt: optionalText(rawSettings.negativePrompt, DEFAULT_SETTINGS.negativePrompt, 3000, "settings.negativePrompt"),
+    negativePrompt: optionalText(rawSettings.negativePrompt, layout === "Single" ? SINGLE_MANHWA_NEGATIVE_PROMPT : DEFAULT_SETTINGS.negativePrompt, 3000, "settings.negativePrompt"),
     baseSeed: wholeNumber(rawSettings.seed, DEFAULT_SETTINGS.baseSeed, 0, 2_147_483_647 - MAX_IMAGE_JOBS, "settings.seed"),
   };
   const suppliedStyleGuide = optionalText(root?.styleGuide ?? root?.style, "", 2500, "styleGuide");
   if (dot && width >= height) throw new Error("Use a vertical page for mahnwa main image, such as 576 × 896.");
-  const styleGuide = [dot ? "Vertical inked page" : DEFAULT_MANHWA_STYLE_GUIDE, suppliedStyleGuide].filter(Boolean).join("\n\n");
+  const styleGuide = [layout === "Single" ? SINGLE_MANHWA_STYLE_GUIDE : dot ? "Vertical inked page" : DEFAULT_MANHWA_STYLE_GUIDE, suppliedStyleGuide].filter(Boolean).join("\n\n");
   const seenIds = new Set<string>();
   const images = rawImages.map((value, index) => {
     const entry = typeof value === "string" ? { prompt: value } : record(value) ? value : null;
@@ -170,7 +203,7 @@ export function parseImageBatchJson(text: string): ImageGenerationInput {
     const seed = wholeNumber(entry.seed, settings.baseSeed + index, 0, 2_147_483_647, `images[${index}].seed`);
     return { id, prompt, seed };
   });
-  return { ...(dot ? {preset: DOT_PRESET} : {}), format: IMAGE_BATCH_FORMAT, version: 1, styleGuide, settings, images };
+  return { ...(dot ? {preset: DOT_PRESET, layout} : {}), format: IMAGE_BATCH_FORMAT, version: 1, styleGuide, settings, images };
 }
 
 async function sha256(value: string): Promise<string> {
@@ -183,6 +216,7 @@ export async function createImageJobs(input: ImageGenerationInput, now = new Dat
   return Promise.all(input.images.map(async (image, batchIndex) => {
     const fingerprintData = {
       preset: input.preset,
+      ...(input.layout === "Single" ? { layout: input.layout } : {}),
       format: input.format,
       version: input.version,
       styleGuide: input.styleGuide,
@@ -199,6 +233,7 @@ export async function createImageJobs(input: ImageGenerationInput, now = new Dat
       id,
       inputId: image.id,
       preset: input.preset,
+      layout: input.layout,
       batchIndex,
       prompt: image.prompt,
       styleGuide: input.styleGuide,

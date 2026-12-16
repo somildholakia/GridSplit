@@ -35,7 +35,7 @@ function validateEndpoint(value) {
   try { url = new URL(String(value || "")); }
   catch { throw new Error("Enter the current HTTPS Cloudflare Quick Tunnel URL."); }
   const host = url.hostname.toLowerCase();
-  if (url.protocol !== "https:" || !host.endsWith(TUNNEL_SUFFIX) || host.length <= TUNNEL_SUFFIX.length
+  if (url.protocol !== "https:" || !host.endsWith(TUNNEL_SUFFIX) || host === "api.trycloudflare.com" || url.port || host.length <= TUNNEL_SUFFIX.length
     || (url.pathname !== "" && url.pathname !== "/") || url.search || url.hash || url.username || url.password) {
     throw new Error("The image proxy only accepts a root HTTPS *.trycloudflare.com endpoint.");
   }
@@ -97,7 +97,7 @@ export default async function handler(req, res) {
       Accept: path.endsWith("/image") ? "image/png" : "application/json",
       "cf-skip-browser-warning": "true",
     };
-    const options = { method, headers, signal: controller.signal, cache: "no-store" };
+    const options = { method, headers, signal: controller.signal, cache: "no-store", redirect: "error" };
     if (method === "POST") {
       headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(payload);
