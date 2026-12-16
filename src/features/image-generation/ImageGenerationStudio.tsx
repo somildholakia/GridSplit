@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import JSZip from "jszip";
 import { AlertCircle, Check, CircleAlert, CircleCheck, CloudUpload, Download, FileJson, Images, LoaderCircle, Pause, Play, Plus, RefreshCw, Server, ShieldCheck, Trash2, Upload, Wifi, X } from "lucide-react";
 import type { StudioProject } from "../../lib/projectStore";
-import { DOT_PRESET, createImageJobs, IMAGE_BATCH_EXAMPLE, MAX_IMAGE_JOBS, parseImageBatchJson, type ImageGenerationJob } from "./imageJobs";
+import { DOT_PRESET, createImageJobs, IMAGE_BATCH_EXAMPLE, MAX_IMAGE_JOBS, matchesImageWorker, parseImageBatchJson, requiredMahnwaLayout, type ImageGenerationJob } from "./imageJobs";
 import { deleteCompletedImages, addImageJobs, deleteImageJob, listImageJobs, updateImageJob } from "./imageGenerationStore";
-import { checkImageWorker, downloadGeneratedImage, readImageJob, submitImageJob, uploadImageToDrive, type ImageWorkerHealth } from "./imageWorker";
+import { checkImageWorker, downloadGeneratedImage, normalizeImageEndpoint, readImageJob, submitImageJob, uploadImageToDrive, type ImageWorkerHealth } from "./imageWorker";
 import { downloadImageGenerationNotebook } from "./colabNotebook";
 import "./image-generation.css";
 
@@ -79,6 +79,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
   const eligibleWorkersRef = useRef<Tunnel[]>([]);
   const queueWakeRef = useRef<() => void>(() => {});
   const pendingQueueRef = useRef<ImageGenerationJob[]>([]);
+  const runScopeRef = useRef<Set<string> | undefined>(undefined);
   const scheduledJobIdsRef = useRef(new Set<string>());
   const runProfileIdRef = useRef<string | null>(null);
 
@@ -164,7 +165,8 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
   const appendNewQueuedJobs = (stored: ImageGenerationJob[]) => {
     if (!runningRef.current) return;
     for (const job of stored) {
-      if (job.status === "queued" && !scheduledJobIdsRef.current.has(job.id)) {
+      if (job.status === "queued" && (!runScopeRef.current || runScopeRef.current.has(job.id))
+        && !scheduledJobIdsRef.current.has(job.id)) {
         scheduledJobIdsRef.current.add(job.id);
         pendingQueueRef.current.push(job);
       }
@@ -182,7 +184,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
       const currentJobs = await listImageJobs();
       setJobs(currentJobs);
       appendNewQueuedJobs(currentJobs);
-      return { inserted, total: generated.length, jobs: currentJobs, ids: new Set(generated.map(job => job.id)) };
+      return { inserted, total: generated.length, jobs: currentJobs, ids: new Set(generated.map(job => job.id)), layout: parsed.layout };
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not add the image JSON to the queue.");
       return null;
@@ -222,9 +224,9 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
       const result = await enqueueJsonBatch(source, true);
       if (!result) return;
       const count = result.jobs.filter(job => result.ids.has(job.id) && job.status === "queued").length;
-      if (!count) { setNotice("All pages are already in the library. No duplicate jobs started."); return; }
+      if (!count) { setNotice("All images are already in the library. No duplicate jobs started."); return; }
       if (!consistentWorkers.length) {
-        setNotice(`${count} pages queued. Connect matching mahnwa main workers in Page mode, check all, then import again to run only this file.`);
+        setNotice(`${count} images queued. Connect a mahnwa main worker in ${result.layout ?? "Page"} mode, check it, then import again to run only this file.`);
         return;
       }
       await startBatch(true, result.ids);
@@ -253,12 +255,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     const rejected: string[] = [];
     for (const entry of entries) {
       try {
-        const url = new URL(entry);
-        const host = url.hostname.toLowerCase();
-        if (url.protocol !== "https:" || !host.endsWith(".trycloudflare.com")
-          || host.length <= ".trycloudflare.com".length || url.pathname !== "/" || url.search || url.hash
-          || url.username || url.password) throw new Error("Use a root HTTPS Cloudflare Quick Tunnel URL.");
-        const normalized = url.origin;
+        const normalized = normalizeImageEndpoint(entry);
         if (existing.has(normalized.toLowerCase())) continue;
         existing.add(normalized.toLowerCase());
         accepted.push({ id: crypto.randomUUID(), url: normalized, label: `Colab ${tunnels.length + accepted.length + 1}`, checking: true });
@@ -330,14 +327,18 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
   const pollJob = async (job: ImageGenerationJob, tunnel: Tunnel): Promise<void> => {
     if (!tunnel.health) throw new Error("Reconnect the original Colab tunnel before checking this image job.");
     let remote = await readImageJob(tunnel.url, job.id);
-    if (remote.profileId && remote.profileId !== tunnel.health.profileId) {
-      throw new Error("The worker model profile changed. No new image was submitted.");
-    }
+    const assertRemoteProfile = () => {
+      if (remote.profileId && remote.profileId !== tunnel.health?.profileId) {
+        throw new Error("The worker model profile changed. No new image was submitted.");
+      }
+    };
+    assertRemoteProfile();
     while (remote.status === "queued" || remote.status === "running") {
       await persistJob({ ...job, status: "running", progress: remote.progress, workerId: tunnel.health.workerId,
         workerEndpoint: tunnel.url, workerLabel: tunnel.label, error: undefined });
       await delay(1400);
       remote = await readImageJob(tunnel.url, job.id);
+      assertRemoteProfile();
     }
     if (remote.status === "failed") {
       await persistJob({ ...job, status: "failed", progress: 0, workerId: tunnel.health.workerId,
@@ -345,9 +346,13 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
       return;
     }
     if (remote.status !== "completed") throw new Error("The original Colab worker returned an unknown job status.");
-    const image = await downloadGeneratedImage(tunnel.url, job.id);
+    const image = await downloadGeneratedImage(tunnel.url, job.id, job);
     await persistJob({ ...job, image, status: "completed", progress: 100, workerId: tunnel.health.workerId,
-      workerEndpoint: tunnel.url, workerLabel: tunnel.label, imageBytes: image.size, imageMimeType: image.type || "image/png", error: undefined });
+      workerEndpoint: tunnel.url, workerLabel: tunnel.label,
+      actualRenderWidth: typeof remote.actualRenderWidth === "number" ? remote.actualRenderWidth : undefined,
+      actualRenderHeight: typeof remote.actualRenderHeight === "number" ? remote.actualRenderHeight : undefined,
+      qualityFallback: typeof remote.qualityFallback === "boolean" ? remote.qualityFallback : undefined,
+      imageBytes: image.size, imageMimeType: image.type || "image/png", error: undefined });
   };
 
   const runOne = async (job: ImageGenerationJob, tunnel: Tunnel): Promise<boolean> => {
@@ -390,14 +395,11 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     if (runningRef.current) return;
     runningRef.current = true;
     stopAfterCurrentRef.current = false;
+    runScopeRef.current = ids;
     setIsRunning(true);
     const workerErrors: string[] = [];
     try {
       pendingQueueRef.current = (await listImageJobs()).filter((job) => job.status === "queued" && (!ids || ids.has(job.id)));
-      if (pendingQueueRef.current.some(job => job.preset === DOT_PRESET) &&
-          !eligibleWorkersRef.current.every(({ health }) => health?.profile?.look === "mahnwa main" && health.profile.layout === "Page")) {
-        throw new Error("Pages remain queued. Use GridSplit_Mahnwa_Main_T4 with mahnwa main and Page selected, then Check all.");
-      }
       scheduledJobIdsRef.current = new Set(pendingQueueRef.current.map((job) => job.id));
       const assignmentCounts = new Map<string, number>();
       const activeWorkerIds = new Set<string>();
@@ -424,8 +426,10 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
           });
           const tunnel = idleWorkers.shift();
           const workerId = tunnel?.health?.workerId;
-          const job = pendingQueueRef.current.shift();
-          if (!tunnel || !workerId || !job) break;
+          if (!tunnel || !workerId) break;
+          const jobIndex = pendingQueueRef.current.findIndex(job => matchesImageWorker(job, tunnel.health?.profile));
+          if (jobIndex === -1) continue;
+          const [job] = pendingQueueRef.current.splice(jobIndex, 1);
           activeWorkerIds.add(workerId);
           assignmentCounts.set(workerId, (assignmentCounts.get(workerId) ?? 0) + 1);
           const task = runOne(job, tunnel)
@@ -449,7 +453,12 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
         dispatch();
         if (activeTasks.size === 0) {
           if (!stopAfterCurrentRef.current && pendingQueueRef.current.length) {
-            workerErrors.push("No available workers. Remaining pages are still queued.");
+            const missingLayouts = [...new Set(pendingQueueRef.current.filter(job =>
+              !eligibleWorkersRef.current.some(({ health }) => matchesImageWorker(job, health?.profile)))
+              .map(requiredMahnwaLayout).filter(Boolean))];
+            workerErrors.push(missingLayouts.length
+              ? `Remaining images need a mahnwa main worker in ${missingLayouts.join(" or ")} mode. Switch to the matching profile and check it before resuming.`
+              : "No available workers. Remaining images are still queued.");
           }
           break;
         }
@@ -462,6 +471,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
       runningRef.current = false;
       setIsRunning(false);
       runProfileIdRef.current = null;
+      runScopeRef.current = undefined;
       pendingQueueRef.current = [];
       scheduledJobIdsRef.current.clear();
     }
@@ -506,7 +516,8 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
       const manifest = completed.map((job, index) => ({
         order: index + 1, fileName: filenameForZip(index), inputId: job.inputId, prompt: job.prompt,
         seed: job.seed, width: job.width, height: job.height, steps: job.steps, guidanceScale: job.guidanceScale,
-        worker: job.workerLabel, generatedAt: job.updatedAt,
+        layout: requiredMahnwaLayout(job), actualRenderWidth: job.actualRenderWidth, actualRenderHeight: job.actualRenderHeight,
+        qualityFallback: job.qualityFallback, worker: job.workerLabel, generatedAt: job.updatedAt,
       }));
       completed.forEach((job, index) => imageFolder.file(filenameForZip(index), job.image as Blob));
       imageFolder.file("manifest.json", JSON.stringify({ format: "gridsplit-generated-images", version: 1, images: manifest }, null, 2));
@@ -586,7 +597,7 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
         <p>Paste your image JSON and start the queue. You can add matching Colab notebooks at any point; GridSplit balances the remaining images across the larger worker pool while current images finish on their assigned notebooks.</p>
       </div>
       <button className="image-generation-button image-generation-download" type="button" onClick={downloadImageGenerationNotebook}>
-        <Download size={15}/> Download Colab notebook
+        <Download size={15}/> Download general worker notebook
       </button>
     </div>
 
@@ -626,8 +637,8 @@ export default function ImageGenerationStudio({ projects, onAddToProject }: Prop
     </section>
 
     <section className="image-generation-step-card">
-      <div className="image-generation-step-title"><span>02</span><div><h2>Import a story or paste JSON</h2><p>GridSplit splits image, page, or scene entries into separate jobs. Each job gets the same manhwa page style and multiple panels in one image; panel arrays become ordered panels on that page.</p></div><FileJson size={19}/></div>
-      <p>For dot, select mahnwa main and Page in Colab. New stories default to 576 × 896. Add blurred sides during editing. Import starts only the selected story on matching workers.</p>
+      <div className="image-generation-step-title"><span>02</span><div><h2>Import a story or paste JSON</h2><p>Each scene or page becomes one job. Use Single for one full-bleed video shot, or Page for comic layouts with panel arrays.</p></div><FileJson size={19}/></div>
+      <p>Match the batch layout with the worker: mahnwa main + Single for video, or mahnwa main + Page for comics. Portraits default to 576 × 896. Add blurred sides only during editing. The general worker download is not the Mahnwa Main Studio notebook.</p>
       <div className="image-generation-json-actions">
         <label className="image-generation-button image-generation-primary image-generation-file-button"><Upload size={14}/> Import dot &amp; generate<input type="file" disabled={busy || isRunning || isChecking} accept=".json,application/json" onChange={event => {
           const file = event.currentTarget.files?.[0];

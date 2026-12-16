@@ -14,7 +14,11 @@ const driveMountCell = [
 ];
 
 function serverCell(): string[] {
-  const source = String.raw`import json
+  const source = String.raw`#@title Start generic image worker (eligible runtime only)
+ENABLE_EXTERNAL_WORKER = False #@param {type:"boolean"}
+if not ENABLE_EXTERNAL_WORKER:
+    raise RuntimeError("External worker is disabled. Enable it only on a runtime that permits external UI use.")
+import json
 import os
 import platform
 import re
@@ -115,7 +119,7 @@ export function createImageGenerationNotebook(): Blob {
         source: [
           "# GridSplit Image Generation · Colab GPU\n",
           "\n",
-          "Run one notebook on each Colab account or GPU session you want to use. All sessions for one batch must use the same model, revision, optional LoRA and GPU profile. The GridSplit page checks the reported profile before it starts distributing jobs.\n",
+          "Use a runtime that permits external web UI use. Free managed Colab without available compute units is not eligible. All sessions for one batch must use the same model, revision, optional LoRA and GPU profile. The GridSplit page checks the reported profile before it starts distributing jobs.\n",
           "\n",
           "The generated PNG files are returned to GridSplit and saved in the browser's local image library. Colab runtimes are temporary; keep the final cell running until the batch finishes. Run the optional Google Drive cell before starting the worker if you want GridSplit to export images into a folder in that account's My Drive."
         ],

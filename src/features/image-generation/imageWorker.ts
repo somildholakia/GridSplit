@@ -16,6 +16,9 @@ export type ImageWorkerJob = {
   progress: number;
   error?: string;
   profileId?: string;
+  actualRenderWidth?: number | null;
+  actualRenderHeight?: number | null;
+  qualityFallback?: boolean;
 };
 
 export function normalizeImageEndpoint(input: string): string {
@@ -24,7 +27,7 @@ export function normalizeImageEndpoint(input: string): string {
   catch { throw new Error("Paste the HTTPS Cloudflare Quick Tunnel URL from a running GridSplit image notebook."); }
   const host = url.hostname.toLowerCase();
   if (url.protocol !== "https:" || !host.endsWith(".trycloudflare.com")
-    || host.length <= ".trycloudflare.com".length || (url.pathname !== "" && url.pathname !== "/")
+    || host === "api.trycloudflare.com" || url.port || host.length <= ".trycloudflare.com".length || (url.pathname !== "" && url.pathname !== "/")
     || url.search || url.hash || url.username || url.password) {
     throw new Error("Use a root HTTPS *.trycloudflare.com URL printed by the image notebook.");
   }
@@ -94,16 +97,32 @@ export async function readImageJob(endpoint: string, jobId: string): Promise<Ima
   return jsonResponse<ImageWorkerJob>(response);
 }
 
-export async function downloadGeneratedImage(endpoint: string, jobId: string): Promise<Blob> {
+export async function downloadGeneratedImage(endpoint: string, jobId: string, expected: Pick<ImageGenerationJob, "width" | "height">): Promise<Blob> {
   const path = "/v1/images/jobs/" + encodeURIComponent(jobId) + "/image";
   const response = await proxyRequest(endpoint, path, "GET", undefined, AbortSignal.timeout(30_000));
   if (!response.ok) throw await responseError(response);
   const mimeType = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
   if (mimeType !== "image/png") throw new Error("The Colab worker did not return a PNG image.");
   const image = await response.blob();
-  if (image.size < 16 || image.size > 30 * 1024 * 1024) throw new Error("The generated PNG is empty or exceeds the 30 MB safety limit.");
-  const signature = new Uint8Array(await image.slice(0, 8).arrayBuffer());
-  if (signature.join(",") !== "137,80,78,71,13,10,26,10") throw new Error("The Colab worker returned invalid PNG bytes.");
+  if (image.size < 33 || image.size > 30 * 1024 * 1024) throw new Error("The generated PNG is empty or exceeds the 30 MB safety limit.");
+  const header = await image.slice(0, 24).arrayBuffer();
+  const signature = new Uint8Array(header, 0, 8);
+  const ihdr = new DataView(header);
+  if (signature.join(",") !== "137,80,78,71,13,10,26,10"
+      || ihdr.getUint32(8) !== 13 || ihdr.getUint32(12) !== 0x49484452) {
+    throw new Error("The worker returned an invalid PNG header.");
+  }
+  if (ihdr.getUint32(16) !== expected.width || ihdr.getUint32(20) !== expected.height) {
+    throw new Error(`The worker PNG dimensions do not match ${expected.width} × ${expected.height}.`);
+  }
+  if (typeof createImageBitmap === "function") {
+    try {
+      const decoded = await createImageBitmap(image);
+      decoded.close();
+    } catch {
+      throw new Error("The worker returned a PNG the browser could not decode.");
+    }
+  }
   return image;
 }
 
