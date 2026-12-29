@@ -8,11 +8,11 @@ describe("dot page import", () => {
     const parsed = parseImageBatchJson(JSON.stringify(batch));
     const jobs = await createImageJobs(parsed);
     expect(jobs.map(job => job.batchIndex)).toEqual([0, 1]);
-    expect(jobs[0]).toMatchObject({preset: DOT_PRESET, width:576, height:896, steps:30, prompt:"Courier in fog, 1. Wide, 2. Close"});
+    expect(jobs[0]).toMatchObject({preset: DOT_PRESET, width:896, height:1344, steps:40, prompt:"Courier in fog, 1. Wide, 2. Close"});
     expect((await createImageJobs(parsed)).map(job => job.id)).toEqual(jobs.map(job => job.id));
     expect(jobs[0].id).not.toBe(jobs[1].id);
   });
-  it("preserves explicit older page sizes with separate job IDs", async () => {
+  it("preserves explicit earlier page sizes with separate job IDs", async () => {
     const fast = parseImageBatchJson(JSON.stringify(batch));
     const old = parseImageBatchJson(JSON.stringify({...batch,settings:{width:832,height:1216}}));
     expect(old.settings).toMatchObject({width:832,height:1216});

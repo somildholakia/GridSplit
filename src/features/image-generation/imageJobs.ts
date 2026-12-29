@@ -110,21 +110,21 @@ export function parseImageBatchJson(text: string): ImageGenerationInput {
 
   const rawSettings = root && record(root.settings) ? root.settings
     : root && record(root.qualitySettings) ? root.qualitySettings : {};
-  const width = wholeNumber(rawSettings.width, dot ? 576 : DEFAULT_SETTINGS.width, 512, 1536, "settings.width");
-  const height = wholeNumber(rawSettings.height, dot ? 896 : DEFAULT_SETTINGS.height, 512, 1536, "settings.height");
+  const width = wholeNumber(rawSettings.width, dot ? 896 : DEFAULT_SETTINGS.width, 512, 1536, "settings.width");
+  const height = wholeNumber(rawSettings.height, dot ? 1344 : DEFAULT_SETTINGS.height, 512, 1536, "settings.height");
   if (width % 64 !== 0 || height % 64 !== 0 || width * height > 1_572_864) {
     throw new Error("Width and height must be multiples of 64, between 512 and 1536, with no more than 1,572,864 total pixels.");
   }
   const settings: ImageGenerationSettings = {
     width,
     height,
-    steps: wholeNumber(rawSettings.steps, dot ? 30 : DEFAULT_SETTINGS.steps, 12, 60, "settings.steps"),
+    steps: wholeNumber(rawSettings.steps, dot ? 40 : DEFAULT_SETTINGS.steps, 12, 60, "settings.steps"),
     guidanceScale: boundedNumber(rawSettings.guidanceScale, DEFAULT_SETTINGS.guidanceScale, 1, 15, "settings.guidanceScale"),
     negativePrompt: optionalText(rawSettings.negativePrompt, DEFAULT_SETTINGS.negativePrompt, 3000, "settings.negativePrompt"),
     baseSeed: wholeNumber(rawSettings.seed, DEFAULT_SETTINGS.baseSeed, 0, 2_147_483_647 - MAX_IMAGE_JOBS, "settings.seed"),
   };
   const suppliedStyleGuide = optionalText(root?.styleGuide ?? root?.style, "", 2500, "styleGuide");
-  if (dot && width >= height) throw new Error("Use a vertical page for mahnwa main image, such as 576 × 896.");
+  if (dot && width >= height) throw new Error("Use a vertical page for mahnwa main image, such as 896 × 1344.");
   const styleGuide = [dot ? "Vertical inked page" : DEFAULT_MANHWA_STYLE_GUIDE, suppliedStyleGuide].filter(Boolean).join("\n\n");
   const seenIds = new Set<string>();
   const images = rawImages.map((value, index) => {

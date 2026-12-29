@@ -22,6 +22,8 @@ Paste a complete JSON file or choose **Open JSON file**. GridSplit splits each e
 
 Every job receives a shared full-color Korean manhwa page style with a Japanese manga book layout: one complete image with multiple sequential panels, consistent character design, clean gutters, expressive acting and cinematic lighting. An entry's `panels` list is combined into one output page in the listed order; the page prompt tells the model to use exactly that many panels. Without a `panels` list, the model is instructed to create a 3–5 panel page. A shared `styleGuide` can add details such as character appearance, palette and setting; the default page style stays in place.
 
+The `mahnwa main image` preset defaults to 896×1344 at 40 steps. It was visually checked against 832×1216 at 32 steps on Colab's T4 profile with the same prompt, seed, guidance, model and sampler. Both renders completed successfully; 896×1344 took 60.2 seconds and the earlier preset took 66.2 seconds in that run. Use this as the portrait quality preset; worker limits still cap any job at 1,572,864 pixels.
+
 For example:
 
 ```json
